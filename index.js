@@ -1,4 +1,4 @@
-// language: JavaScript (ES Module), file: index.js, runtime: Node.js + FFmpeg
+// language: JavaScript (ES Module), file: index.js, runtime: Node.js + FFmpeg + yt-dlp + libwebp
 import makeWASocket, {
     useMultiFileAuthState,
     DisconnectReason,
@@ -11,6 +11,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import ffmpeg from 'fluent-ffmpeg';
+import yts from 'yt-search';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -18,8 +19,11 @@ import readline from 'readline';
 import { execFile } from 'child_process';
 import { fileURLToPath } from 'url';
 
+const ytSearch = yts.default || yts;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCHEDULES_PATH = path.join(__dirname, 'schedules.json');
+const SETTINGS_PATH = path.join(__dirname, 'settings.json');
+const MEDIA_CACHE_PATH = path.join(__dirname, 'media_cache.json');
 const SESSION_PATH = path.join(__dirname, 'auth_session');
 
 // === PATCH PROTOBUF STATIC ENCODER ===
@@ -49,10 +53,176 @@ try {
         };
 
         StickerMsg._audioPatched = true;
-        console.log('[INFO] Protobuf StickerMessage.audioMessage patched');
+        console.log('[INFO] Binary Encoder StickerMessage.audioMessage (Field 26) berhasil di-patch!');
     }
 } catch (e) {
     console.log('[WARN] Gagal patch Protobuf:', e.message);
+}
+
+// === MANAJEMEN MODE BOT (.admin / .public) ===
+function loadSettings() {
+    try {
+        if (!fs.existsSync(SETTINGS_PATH)) {
+            const init = { adminOnly: false };
+            fs.writeFileSync(SETTINGS_PATH, JSON.stringify(init, null, 2));
+            return init;
+        }
+        const parsed = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
+        return { adminOnly: Boolean(parsed?.adminOnly) };
+    } catch {
+        return { adminOnly: false };
+    }
+}
+
+function saveSettings(data) {
+    try {
+        fs.writeFileSync(SETTINGS_PATH, JSON.stringify(data, null, 2));
+    } catch {}
+}
+
+let botSettings = loadSettings();
+
+// === CACHE METADATA MEDIA & SESI PENCARIAN LAGU ===
+const mediaStore = new Map();
+const botSentIds = new Set();
+const songSearchSessions = new Map();
+const SONG_SESSION_TTL_MS = 2 * 60 * 1000;
+
+function loadMediaStore() {
+    try {
+        if (!fs.existsSync(MEDIA_CACHE_PATH)) return;
+        const entries = JSON.parse(fs.readFileSync(MEDIA_CACHE_PATH, 'utf8'));
+        if (Array.isArray(entries)) {
+            for (const [id, val] of entries) {
+                if (id && val) mediaStore.set(id, val);
+            }
+        }
+    } catch {}
+}
+
+function saveMediaStore() {
+    try {
+        const entries = Array.from(mediaStore.entries()).slice(-300);
+        mediaStore.clear();
+        for (const [k, v] of entries) mediaStore.set(k, v);
+        fs.writeFileSync(MEDIA_CACHE_PATH, JSON.stringify(entries, null, 2));
+    } catch {}
+}
+
+loadMediaStore();
+
+function trackBotSentId(id) {
+    if (!id) return;
+    botSentIds.add(id);
+    if (botSentIds.size > 400) {
+        const first = botSentIds.values().next().value;
+        botSentIds.delete(first);
+    }
+}
+
+function unwrapMessageContainer(rawMsg) {
+    if (!rawMsg) return null;
+    let m = rawMsg;
+    for (let i = 0; i < 6; i++) {
+        if (m?.ephemeralMessage?.message) {
+            m = m.ephemeralMessage.message;
+        } else if (m?.viewOnceMessage?.message) {
+            m = m.viewOnceMessage.message;
+        } else if (m?.viewOnceMessageV2?.message) {
+            m = m.viewOnceMessageV2.message;
+        } else if (m?.viewOnceMessageV2Extension?.message) {
+            m = m.viewOnceMessageV2Extension.message;
+        } else if (m?.documentWithCaptionMessage?.message) {
+            m = m.documentWithCaptionMessage.message;
+        } else {
+            break;
+        }
+    }
+    return m;
+}
+
+function getContextInfo(unwrappedMsg) {
+    if (!unwrappedMsg) return null;
+    return (
+        unwrappedMsg.extendedTextMessage?.contextInfo ||
+        unwrappedMsg.imageMessage?.contextInfo ||
+        unwrappedMsg.videoMessage?.contextInfo ||
+        unwrappedMsg.audioMessage?.contextInfo ||
+        unwrappedMsg.stickerMessage?.contextInfo ||
+        unwrappedMsg.documentMessage?.contextInfo ||
+        null
+    );
+}
+
+function extractMediaFromUnwrapped(unwrappedMsg) {
+    if (!unwrappedMsg) return null;
+    const validTypes = ['imageMessage', 'videoMessage', 'stickerMessage', 'audioMessage'];
+    for (const t of validTypes) {
+        if (unwrappedMsg[t]) {
+            return { type: t, mediaData: unwrappedMsg[t] };
+        }
+    }
+    if (unwrappedMsg.documentMessage) {
+        const mime = unwrappedMsg.documentMessage.mimetype || '';
+        if (mime.startsWith('image/')) {
+            return { type: 'imageMessage', mediaData: unwrappedMsg.documentMessage };
+        }
+        if (mime.startsWith('video/')) {
+            return { type: 'videoMessage', mediaData: unwrappedMsg.documentMessage };
+        }
+        if (mime.startsWith('audio/')) {
+            return { type: 'audioMessage', mediaData: unwrappedMsg.documentMessage };
+        }
+    }
+    return null;
+}
+
+function rememberMediaMessage(waMsg, skipDiskSave = false) {
+    try {
+        const id = waMsg?.key?.id;
+        if (!id || !waMsg?.message) return false;
+        const unwrapped = unwrapMessageContainer(waMsg.message);
+        const extracted = extractMediaFromUnwrapped(unwrapped);
+        if (extracted && (extracted.mediaData?.url || extracted.mediaData?.directPath)) {
+            mediaStore.set(id, {
+                type: extracted.type,
+                mediaData: extracted.mediaData,
+                key: waMsg.key
+            });
+            if (!skipDiskSave) saveMediaStore();
+            return true;
+        }
+    } catch {}
+    return false;
+}
+
+async function safeDownloadMedia(sock, targetInfo) {
+    const media = targetInfo.mediaData;
+    if (!media?.url && !media?.directPath) {
+        throw new Error(
+            'Media lama di Self-Chat tidak lagi menyimpan link unduhan WhatsApp. Kirim ulang medianya (atau teruskan ulang), lalu balas dengan perintahnya.'
+        );
+    }
+
+    const clonedMedia = { ...media };
+    if (!clonedMedia.url && clonedMedia.directPath) {
+        clonedMedia.url = `https://mmg.whatsapp.net${clonedMedia.directPath}`;
+    }
+
+    const msgForDownload = {
+        key: targetInfo.key,
+        message: { [targetInfo.type]: clonedMedia }
+    };
+
+    return await downloadMediaMessage(
+        msgForDownload,
+        'buffer',
+        {},
+        {
+            logger: pino({ level: 'silent' }),
+            reuploadRequest: sock.updateMediaMessage
+        }
+    );
 }
 
 // === MANAJEMEN SCHEDULES.JSON ===
@@ -237,7 +407,8 @@ setInterval(async () => {
             try {
                 await activeSock.sendPresenceUpdate('composing', job.targetJid);
                 await sleep(1200);
-                await activeSock.sendMessage(job.targetJid, { text: job.message });
+                const sent = await activeSock.sendMessage(job.targetJid, { text: job.message });
+                trackBotSentId(sent?.key?.id);
                 await activeSock.sendPresenceUpdate('paused', job.targetJid);
 
                 job.sentCount += 1;
@@ -249,9 +420,10 @@ setInterval(async () => {
                     job.completedAt = sentTime;
                     saveSchedules(schedules);
                     if (job.notifyJid) {
-                        await activeSock.sendMessage(job.notifyJid, {
+                        const notif = await activeSock.sendMessage(job.notifyJid, {
                             text: `✅ *Jadwal #${job.id} Selesai*\nNomor: ${job.targetLabel}\nTerkirim: *${job.sentCount}/${job.totalCount} pesan*\nSelesai pada: ${sentTime}`
                         });
+                        trackBotSentId(notif?.key?.id);
                     }
                 } else {
                     job.nextRunAt = Date.now() + job.intervalSec * 1000;
@@ -262,9 +434,10 @@ setInterval(async () => {
                 job.logs.push(`${formatWib(Date.now())} - Gagal: ${err.message}`);
                 saveSchedules(schedules);
                 if (job.notifyJid) {
-                    await activeSock.sendMessage(job.notifyJid, {
+                    const notif = await activeSock.sendMessage(job.notifyJid, {
                         text: `❌ *Jadwal #${job.id} Gagal*\nNomor: ${job.targetLabel}\nAlasan: ${err.message}`
                     });
+                    trackBotSentId(notif?.key?.id);
                 }
             }
         }
@@ -276,85 +449,221 @@ setInterval(async () => {
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 const question = (text) => new Promise((resolve) => rl.question(text, resolve));
 
-// === PARSER ARGUMEN STIKER (CROP, DURASI, VOLUME) ===
-function parseStickerArgs(argsArray) {
-    const validModes = ['tengah', 'center', 'crop', 'atas', 'top', 'bawah', 'bottom', 'kiri', 'left', 'kanan', 'right'];
-    let cropMode = 'auto';
-    let customSeconds = null;
-    let volumeFilter = null;
-    let volumeLabel = null;
+// === PENGUAT LOUDNESS SPEAKER PONSEL (TRUE-PEAK SAFE -1.3 dBFS) ===
+const DEFAULT_SA_NORMALIZER = [
+    'highpass=f=150',
+    'equalizer=f=1800:t=q:w=1.1:g=3.5',
+    'equalizer=f=3200:t=q:w=1.2:g=3.0',
+    'dynaudnorm=f=100:g=11:p=0.85:m=10',
+    'alimiter=limit=0.85:attack=2:release=40'
+].join(',');
 
-    for (let i = 0; i < argsArray.length; i++) {
-        const arg = argsArray[i].toLowerCase();
+function buildLoudnessBoostFilter(boostDb, label) {
+    const clampedDb = Math.min(24, Math.max(2, boostDb));
+    const filter = [
+        'highpass=f=170',
+        'equalizer=f=1800:t=q:w=1.1:g=4.5',
+        'equalizer=f=3200:t=q:w=1.2:g=4.0',
+        'dynaudnorm=f=100:g=11:p=0.85:m=14',
+        `acompressor=threshold=-22dB:ratio=5:attack=5:release=50:makeup=${clampedDb.toFixed(1)}dB`,
+        'alimiter=limit=0.86:attack=2:release=40'
+    ].join(',');
+    return { filter, label };
+}
 
-        if (validModes.includes(arg)) {
-            cropMode = arg;
-            continue;
-        }
-
-        const durMatch = arg.match(/^(\d+)(s|d|detik)?$/);
-        if (durMatch) {
-            const val = Number(durMatch[1]);
-            if (val >= 1 && val <= 30) {
-                customSeconds = val;
-                continue;
-            }
-        }
-
-        if (arg === 'vol' || arg === 'volume') {
-            const nextVal = (argsArray[i + 1] || '').toLowerCase();
-            const parsedVol = parseVolumeToken(nextVal);
-            if (parsedVol) {
-                volumeFilter = parsedVol.filter;
-                volumeLabel = parsedVol.label;
-                i++;
-                continue;
-            }
-        } else if (arg.startsWith('vol')) {
-            const parsedVol = parseVolumeToken(arg.slice(3));
-            if (parsedVol) {
-                volumeFilter = parsedVol.filter;
-                volumeLabel = parsedVol.label;
-                continue;
-            }
-        }
+function buildBoostOrCutFilter(mult, label) {
+    if (mult > 1) {
+        const boostDb = 20 * Math.log10(mult);
+        return buildLoudnessBoostFilter(boostDb, label);
     }
-
-    return { cropMode, customSeconds, volumeFilter, volumeLabel };
+    return { filter: `volume=${mult}`, label };
 }
 
 function parseVolumeToken(token) {
     if (!token) return null;
+    if (token === 'max' || token === 'maks' || token === 'full') {
+        return buildLoudnessBoostFilter(22, 'MAX (+22dB)');
+    }
     const dbMatch = token.match(/^([+-]?\d+(?:\.\d+)?)db$/);
     if (dbMatch) {
-        const db = Math.max(-30, Math.min(30, Number(dbMatch[1])));
-        return { filter: `volume=${db}dB`, label: `${db > 0 ? '+' : ''}${db}dB` };
+        const rawDb = Number(dbMatch[1]);
+        if (rawDb > 0) {
+            return buildLoudnessBoostFilter(rawDb, `+${Math.min(24, rawDb)}dB`);
+        }
+        const clampedDb = Math.max(-30, rawDb);
+        return { filter: `volume=${clampedDb}dB`, label: `${clampedDb}dB` };
     }
     const pctMatch = token.match(/^(\d+(?:\.\d+)?)%$/);
     if (pctMatch) {
         const mult = Math.max(0.1, Math.min(10, Number(pctMatch[1]) / 100));
-        return { filter: `volume=${mult}`, label: `${Math.round(mult * 100)}%` };
+        return buildBoostOrCutFilter(mult, `${Math.round(mult * 100)}%`);
     }
     const multMatch = token.match(/^(\d+(?:\.\d+)?)x?$/);
     if (multMatch) {
         const mult = Math.max(0.1, Math.min(10, Number(multMatch[1])));
-        return { filter: `volume=${mult}`, label: `${mult}x` };
+        return buildBoostOrCutFilter(mult, `${mult}x`);
     }
     return null;
+}
+
+// === PENGUBAH SUARA (EFEK AUDIO + RASIO KECEPATAN VIDEO SINKRON) ===
+function parseVoiceEffect(token) {
+    const key = (token || '').toLowerCase();
+    switch (key) {
+        case 'bass':
+        case 'bassboost':
+            return {
+                name: 'bass',
+                label: 'Bass Boost',
+                filter: 'bass=g=14:f=110:w=0.6,equalizer=f=2200:t=q:w=1.2:g=2.5',
+                speedRatio: 1.0
+            };
+        case 'tupai':
+        case 'chipmunk':
+            return {
+                name: 'tupai',
+                label: 'Tupai (Chipmunk)',
+                filter: 'asetrate=48000*1.35,aresample=48000',
+                speedRatio: 1.35
+            };
+        case 'slow':
+        case 'lambat':
+            return {
+                name: 'slow',
+                label: 'Slow (Berat)',
+                filter: 'asetrate=48000*0.8,aresample=48000',
+                speedRatio: 0.8
+            };
+        case 'gema':
+        case 'echo':
+            return {
+                name: 'gema',
+                label: 'Gema (Echo)',
+                filter: 'aecho=0.8:0.88:260:0.45',
+                speedRatio: 1.0
+            };
+        case 'robot':
+            return {
+                name: 'robot',
+                label: 'Robot',
+                filter: 'vibrato=f=35:d=0.6,aecho=0.8:0.85:25:0.45,highpass=f=300,lowpass=f=3200',
+                speedRatio: 1.0
+            };
+        default:
+            return null;
+    }
+}
+
+function composeAudioFilterChain({ effectObj = null, volumeFilter = null, useDefaultLoud = false }) {
+    const chain = [];
+    if (effectObj?.filter) {
+        chain.push(effectObj.filter);
+    }
+    if (volumeFilter) {
+        chain.push(volumeFilter);
+    } else if (useDefaultLoud) {
+        chain.push(DEFAULT_SA_NORMALIZER);
+    } else if (effectObj) {
+        chain.push('alimiter=limit=0.86:attack=2:release=40');
+    }
+    return chain.length > 0 ? chain.join(',') : null;
+}
+
+// === PARSER WAKTU POTONG (DETIK ATAU MENIT:DETIK) ===
+function parseTimeSeconds(token) {
+    if (!token) return null;
+    const clean = token.toLowerCase().replace(/s$/, '');
+    if (/^\d+(?:\.\d+)?$/.test(clean)) {
+        const val = Number(clean);
+        return Number.isFinite(val) && val >= 0 ? val : null;
+    }
+    const parts = clean.split(':');
+    if (parts.length === 2 && /^\d+$/.test(parts[0]) && /^\d+(?:\.\d+)?$/.test(parts[1])) {
+        return Number(parts[0]) * 60 + Number(parts[1]);
+    }
+    if (parts.length === 3 && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1]) && /^\d+(?:\.\d+)?$/.test(parts[2])) {
+        return Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2]);
+    }
+    return null;
+}
+
+function parseStickerArgs(argsArray) {
+    const validModes = ['tengah', 'center', 'crop', 'atas', 'top', 'bawah', 'bottom', 'kiri', 'left', 'kanan', 'right'];
+    let cropMode = 'auto';
+    let volumeFilter = null;
+    let volumeLabel = null;
+    let effectObj = null;
+    let cutStart = null;
+    let cutDuration = null;
+
+    for (let i = 0; i < argsArray.length; i++) {
+        const arg = argsArray[i].toLowerCase();
+        if (validModes.includes(arg)) {
+            cropMode = arg;
+            continue;
+        }
+        if (arg === 'vol' || arg === 'volume') {
+            const parsed = parseVolumeToken((argsArray[i + 1] || '').toLowerCase());
+            if (parsed) {
+                volumeFilter = parsed.filter;
+                volumeLabel = parsed.label;
+                i++;
+            }
+            continue;
+        }
+        if (arg.startsWith('vol')) {
+            const parsed = parseVolumeToken(arg.slice(3));
+            if (parsed) {
+                volumeFilter = parsed.filter;
+                volumeLabel = parsed.label;
+            }
+            continue;
+        }
+        if (arg === 'efek' || arg === 'effect') {
+            const parsedFx = parseVoiceEffect(argsArray[i + 1]);
+            if (parsedFx) {
+                effectObj = parsedFx;
+                i++;
+            }
+            continue;
+        }
+        if (arg === 'cut' || arg === 'potong') {
+            const s = parseTimeSeconds(argsArray[i + 1]);
+            if (s !== null) {
+                cutStart = s;
+                i++;
+                const d = parseTimeSeconds(argsArray[i + 1]);
+                if (d !== null && d > 0) {
+                    cutDuration = d;
+                    i++;
+                }
+            }
+            continue;
+        }
+    }
+
+    return { cropMode, volumeFilter, volumeLabel, effectObj, cutStart, cutDuration };
 }
 
 function getMediaInfo(inputPath) {
     return new Promise((resolve) => {
         ffmpeg.ffprobe(inputPath, (err, metadata) => {
-            const rawDur = metadata?.format?.duration || 10;
-            const duration = Math.min(30, Math.max(1, Math.ceil(rawDur)));
+            const rawDuration = Number(metadata?.format?.duration) || 10;
+            const duration = Math.min(30, Math.max(1, Math.ceil(rawDuration)));
+            const hasAudio = Boolean(metadata?.streams?.some((s) => s.codec_type === 'audio'));
+            const hasVideo = Boolean(metadata?.streams?.some((s) => s.codec_type === 'video'));
 
             const videoStream = metadata?.streams?.find((s) => s.width && s.height);
             const rotation = Math.abs(Number(videoStream?.tags?.rotate || 0));
             const origW = rotation === 90 || rotation === 270 ? (videoStream?.height || 0) : (videoStream?.width || 0);
             const origH = rotation === 90 || rotation === 270 ? (videoStream?.width || 0) : (videoStream?.height || 0);
 
-            const seekPoint = Math.max(0, (rawDur * 0.5) - 0.5).toFixed(2);
+            if (!hasVideo || origW === 0 || origH === 0) {
+                resolve({ rawDuration, duration, autoCrop: null, hasAudio, hasVideo });
+                return;
+            }
+
+            const seekPoint = Math.max(0, (rawDuration * 0.5) - 0.5).toFixed(2);
 
             execFile(
                 'ffmpeg',
@@ -376,11 +685,38 @@ function getMediaInfo(inputPath) {
                             autoCrop = `crop=${cw}:${ch}:${cx}:${cy}`;
                         }
                     }
-                    resolve({ duration, autoCrop });
+                    resolve({ rawDuration, duration, autoCrop, hasAudio, hasVideo });
                 }
             );
         });
     });
+}
+
+function resolveTrimRange(rawDuration, cutStart, cutDuration, maxClampSeconds = null) {
+    let startSec = 0;
+    let effSec = rawDuration;
+
+    if (cutStart !== null) {
+        if (cutStart >= rawDuration) {
+            throw new Error(
+                `Titik mulai potong (${cutStart} detik) melebihi durasi media (${Math.floor(rawDuration)} detik).`
+            );
+        }
+        startSec = cutStart;
+        effSec = cutDuration !== null
+            ? Math.min(cutDuration, rawDuration - startSec)
+            : (rawDuration - startSec);
+    }
+
+    if (maxClampSeconds !== null) {
+        effSec = Math.min(maxClampSeconds, Math.max(1, effSec));
+    }
+
+    return {
+        startSec,
+        durationSec: Math.max(0.5, effSec),
+        ceilSeconds: Math.max(1, Math.ceil(effSec))
+    };
 }
 
 function addStickerExif(webpBuffer, packName = 'Sound Stickers', author = 'BotWA') {
@@ -404,13 +740,7 @@ function addStickerExif(webpBuffer, packName = 'Sound Stickers', author = 'BotWA
     exifChunkHeader.writeUInt32LE(exifPayload.length, 4);
     const exifPad = exifPayload.length % 2 === 1 ? Buffer.from([0x00]) : Buffer.alloc(0);
 
-    let baseWebp = webpBuffer;
-    const exifIndex = webpBuffer.indexOf(Buffer.from('EXIF'));
-    if (exifIndex > 12) {
-        baseWebp = webpBuffer.subarray(0, exifIndex);
-    }
-
-    const chunkFourCC = baseWebp.toString('ascii', 12, 16);
+    const chunkFourCC = webpBuffer.toString('ascii', 12, 16);
     if (chunkFourCC === 'VP8 ' || chunkFourCC === 'VP8L') {
         const vp8xHeader = Buffer.alloc(18);
         vp8xHeader.write('VP8X', 0, 4, 'ascii');
@@ -419,7 +749,7 @@ function addStickerExif(webpBuffer, packName = 'Sound Stickers', author = 'BotWA
         vp8xHeader.writeUIntLE(511, 12, 3);
         vp8xHeader.writeUIntLE(511, 15, 3);
 
-        const bodyWithoutRiff = baseWebp.subarray(12);
+        const bodyWithoutRiff = webpBuffer.subarray(12);
         const combined = Buffer.concat([
             Buffer.from('RIFF'),
             Buffer.alloc(4),
@@ -434,7 +764,7 @@ function addStickerExif(webpBuffer, packName = 'Sound Stickers', author = 'BotWA
         return combined;
     }
 
-    const updatedWebp = Buffer.from(baseWebp);
+    const updatedWebp = Buffer.from(webpBuffer);
     if (chunkFourCC === 'VP8X') {
         updatedWebp[20] = updatedWebp[20] | 0x08;
     }
@@ -488,15 +818,35 @@ function buildScaleFilter(size, cropMode, autoCrop) {
     return filterChain.join(',');
 }
 
-function runFfmpegWebp(inputPath, outputPath, isVideo, maxSeconds, size, fps, quality, cropMode, autoCrop) {
+function runFfmpegWebp(
+    inputPath,
+    outputPath,
+    isVideo,
+    maxSeconds,
+    size,
+    fps,
+    quality,
+    cropMode,
+    autoCrop,
+    startSec = 0,
+    speedRatio = 1.0
+) {
     return new Promise((resolve, reject) => {
         const vf = buildScaleFilter(size, cropMode, autoCrop);
+        const cmd = ffmpeg(inputPath);
+
+        if (isVideo && startSec > 0) {
+            cmd.inputOptions(['-ss', String(startSec)]);
+        }
+
+        const ptsFilter = speedRatio !== 1.0 ? `setpts=${(1 / speedRatio).toFixed(4)}*PTS,` : '';
+        const outDuration = speedRatio !== 1.0 ? Math.min(30, Math.max(1, maxSeconds / speedRatio)) : maxSeconds;
 
         const args = isVideo
             ? [
-                  '-vf', `${vf},fps=${fps}`,
+                  '-vf', `${ptsFilter}${vf},fps=${fps}`,
                   '-loop', '0',
-                  '-t', String(maxSeconds),
+                  '-t', String(outDuration),
                   '-quality', String(quality),
                   '-compression_level', '4',
                   '-an',
@@ -508,8 +858,7 @@ function runFfmpegWebp(inputPath, outputPath, isVideo, maxSeconds, size, fps, qu
                   '-quality', '85'
               ];
 
-        ffmpeg(inputPath)
-            .outputOptions(args)
+        cmd.outputOptions(args)
             .toFormat('webp')
             .save(outputPath)
             .on('end', () => resolve(outputPath))
@@ -517,9 +866,18 @@ function runFfmpegWebp(inputPath, outputPath, isVideo, maxSeconds, size, fps, qu
     });
 }
 
-async function renderWebp(inputPath, outputPath, isVideo = false, maxSeconds = 10, cropMode = 'auto', autoCrop = null) {
+async function renderWebp(
+    inputPath,
+    outputPath,
+    isVideo = false,
+    maxSeconds = 10,
+    cropMode = 'auto',
+    autoCrop = null,
+    startSec = 0,
+    speedRatio = 1.0
+) {
     if (!isVideo) {
-        return runFfmpegWebp(inputPath, outputPath, false, 1, 512, 1, 85, cropMode, autoCrop);
+        return runFfmpegWebp(inputPath, outputPath, false, 1, 512, 1, 85, cropMode, autoCrop, 0, 1.0);
     }
 
     const presets = [
@@ -530,7 +888,19 @@ async function renderWebp(inputPath, outputPath, isVideo = false, maxSeconds = 1
     ];
 
     for (const preset of presets) {
-        await runFfmpegWebp(inputPath, outputPath, true, maxSeconds, preset.size, preset.fps, preset.quality, cropMode, autoCrop);
+        await runFfmpegWebp(
+            inputPath,
+            outputPath,
+            true,
+            maxSeconds,
+            preset.size,
+            preset.fps,
+            preset.quality,
+            cropMode,
+            autoCrop,
+            startSec,
+            speedRatio
+        );
         const sizeKB = fs.statSync(outputPath).size / 1024;
         console.log(`[CHECK] Mode:${cropMode} | ${preset.size}px @${preset.fps}fps Q${preset.quality} -> ${Math.round(sizeKB)} KB`);
         if (sizeKB <= 900) {
@@ -540,20 +910,145 @@ async function renderWebp(inputPath, outputPath, isVideo = false, maxSeconds = 1
     return outputPath;
 }
 
-function renderAudioM4a(inputPath, outputPath, maxSeconds = 30, volumeFilter = null) {
-    return new Promise((resolve, reject) => {
-        const cmd = ffmpeg(inputPath)
-            .noVideo()
-            .audioCodec('aac')
-            .audioBitrate('64k')
-            .audioChannels(1)
-            .audioFrequency(44100);
+// === RENDER STIKER MEME (FONT ANDROID + WORD-WRAP + TEXTFILE ANTI-ERROR SIMBOL) ===
+function resolveSystemFontPath() {
+    const candidates = [
+        '/system/fonts/Roboto-Bold.ttf',
+        '/system/fonts/NotoSans-Bold.ttf',
+        '/system/fonts/DroidSans-Bold.ttf',
+        '/system/fonts/Roboto-Regular.ttf',
+        '/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans-Bold.ttf',
+        '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
+    ];
+    for (const p of candidates) {
+        if (fs.existsSync(p)) return p;
+    }
+    return null;
+}
 
-        if (volumeFilter) {
-            cmd.audioFilters(volumeFilter);
+function wrapMemeLines(text, maxChars = 20) {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim().toUpperCase();
+    if (!clean) return '';
+    const words = clean.split(' ');
+    const lines = [];
+    let current = '';
+
+    for (const w of words) {
+        if (!current) {
+            current = w;
+        } else if ((current + ' ' + w).length <= maxChars) {
+            current += ' ' + w;
+        } else {
+            lines.push(current);
+            current = w;
+        }
+    }
+    if (current) lines.push(current);
+    return lines.join('\n');
+}
+
+function renderMemeWebp(imagePath, outputWebpPath, topText, bottomText, stamp) {
+    return new Promise((resolve, reject) => {
+        const wrappedTop = wrapMemeLines(topText, 20);
+        const wrappedBottom = wrapMemeLines(bottomText, 20);
+
+        const topTxtFile = path.join(__dirname, `meme_top_${stamp}.txt`);
+        const bottomTxtFile = path.join(__dirname, `meme_bot_${stamp}.txt`);
+
+        const cleanupTxt = () => {
+            try { if (fs.existsSync(topTxtFile)) fs.unlinkSync(topTxtFile); } catch {}
+            try { if (fs.existsSync(bottomTxtFile)) fs.unlinkSync(bottomTxtFile); } catch {}
+        };
+
+        const fontPath = resolveSystemFontPath();
+        const fontOpt = fontPath ? `fontfile='${fontPath.replace(/:/g, '\\:')}':` : '';
+
+        const filters = [
+            'format=yuva420p,scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
+        ];
+
+        if (wrappedTop) {
+            fs.writeFileSync(topTxtFile, wrappedTop, 'utf8');
+            const escTop = topTxtFile.replace(/:/g, '\\:');
+            filters.push(
+                `drawtext=${fontOpt}textfile='${escTop}':fontcolor=white:borderw=4:bordercolor=black:fontsize=38:line_spacing=4:x=(w-text_w)/2:y=16`
+            );
         }
 
-        cmd.outputOptions(['-t', String(maxSeconds), '-movflags', '+faststart'])
+        if (wrappedBottom) {
+            fs.writeFileSync(bottomTxtFile, wrappedBottom, 'utf8');
+            const escBot = bottomTxtFile.replace(/:/g, '\\:');
+            filters.push(
+                `drawtext=${fontOpt}textfile='${escBot}':fontcolor=white:borderw=4:bordercolor=black:fontsize=38:line_spacing=4:x=(w-text_w)/2:y=h-text_h-16`
+            );
+        }
+
+        ffmpeg(imagePath)
+            .outputOptions([
+                '-vf', filters.join(','),
+                '-vframes', '1',
+                '-quality', '85'
+            ])
+            .toFormat('webp')
+            .save(outputWebpPath)
+            .on('end', () => {
+                cleanupTxt();
+                resolve(outputWebpPath);
+            })
+            .on('error', (err) => {
+                cleanupTxt();
+                reject(err);
+            });
+    });
+}
+
+// === RENDER FOTO DIAM MENJADI ANIMATED WEBP 2 FPS (AGAR SOUND STICKER FOTO BERSUARA) ===
+function renderAnimatedImageWebp(imagePath, outputPath, durationSeconds = 5, cropMode = 'auto', autoCrop = null) {
+    return new Promise((resolve, reject) => {
+        const vf = buildScaleFilter(512, cropMode, autoCrop);
+        const clampedDur = Math.min(30, Math.max(1, durationSeconds));
+
+        ffmpeg(imagePath)
+            .inputOptions(['-loop', '1', '-framerate', '2'])
+            .outputOptions([
+                '-vf', `${vf},fps=2`,
+                '-loop', '0',
+                '-t', String(clampedDur),
+                '-quality', '80',
+                '-compression_level', '4',
+                '-an'
+            ])
+            .toFormat('webp')
+            .save(outputPath)
+            .on('end', () => resolve(outputPath))
+            .on('error', (err) => reject(err));
+    });
+}
+
+// === MONO 96KBPS + 48KHZ + .toFormat('ipod') ===
+function renderAudioM4a(inputPath, outputPath, maxSeconds = 30, audioFilter = null, startSec = 0) {
+    return new Promise((resolve, reject) => {
+        const opts = ['-movflags', '+faststart'];
+        if (maxSeconds) {
+            opts.unshift('-t', String(maxSeconds));
+        }
+
+        const cmd = ffmpeg(inputPath);
+        if (startSec > 0) {
+            cmd.inputOptions(['-ss', String(startSec)]);
+        }
+
+        cmd.noVideo()
+            .audioCodec('aac')
+            .audioBitrate('96k')
+            .audioChannels(1)
+            .audioFrequency(48000);
+
+        if (audioFilter) {
+            cmd.audioFilters(audioFilter);
+        }
+
+        cmd.outputOptions(opts)
             .toFormat('ipod')
             .save(outputPath)
             .on('end', () => resolve(outputPath))
@@ -561,32 +1056,66 @@ function renderAudioM4a(inputPath, outputPath, maxSeconds = 30, volumeFilter = n
     });
 }
 
-function renderAudioMp3(inputPath, outputPath, volumeFilter = null) {
+function renderVideoProcessed(inputPath, outputPath, { audioFilter = null, startSec = 0, durationSec = null, speedRatio = 1.0 }) {
     return new Promise((resolve, reject) => {
-        const cmd = ffmpeg(inputPath)
-            .noVideo()
-            .audioCodec('libmp3lame')
-            .audioBitrate('128k');
-
-        if (volumeFilter) {
-            cmd.audioFilters(volumeFilter);
+        const cmd = ffmpeg(inputPath);
+        if (startSec > 0) {
+            cmd.inputOptions(['-ss', String(startSec)]);
         }
 
-        cmd.toFormat('mp3')
+        const outOpts = ['-movflags', '+faststart'];
+        if (durationSec !== null) {
+            const finalDur = speedRatio !== 1.0 ? durationSec / speedRatio : durationSec;
+            outOpts.unshift('-t', String(finalDur));
+        }
+
+        if (speedRatio !== 1.0) {
+            cmd.videoCodec('libx264')
+                .videoFilters(`setpts=${(1 / speedRatio).toFixed(4)}*PTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p`)
+                .outputOptions(['-preset', 'veryfast', '-crf', '24']);
+        } else {
+            cmd.videoCodec('copy');
+        }
+
+        cmd.audioCodec('aac')
+            .audioBitrate('128k')
+            .audioFrequency(48000);
+
+        if (audioFilter) {
+            cmd.audioFilters(audioFilter);
+        }
+
+        cmd.outputOptions(outOpts)
             .save(outputPath)
             .on('end', () => resolve(outputPath))
             .on('error', (err) => reject(err));
     });
 }
 
-function renderVideoVolume(inputPath, outputPath, volumeFilter) {
+// === PUTAR BALIK (REVERSE) VIDEO & AUDIO ===
+function renderVideoReverse(inputPath, outputPath, hasAudio = true, maxSeconds = 15) {
     return new Promise((resolve, reject) => {
-        ffmpeg(inputPath)
-            .videoCodec('copy')
-            .audioCodec('aac')
-            .audioBitrate('128k')
-            .audioFilters(volumeFilter)
-            .outputOptions(['-movflags', '+faststart'])
+        const cmd = ffmpeg(inputPath)
+            .videoCodec('libx264')
+            .videoFilters("scale='min(720,iw)':-2,reverse,format=yuv420p");
+
+        const outOpts = [
+            '-t', String(maxSeconds),
+            '-preset', 'veryfast',
+            '-crf', '25',
+            '-movflags', '+faststart'
+        ];
+
+        if (hasAudio) {
+            cmd.audioCodec('aac')
+                .audioBitrate('128k')
+                .audioFrequency(48000)
+                .audioFilters('areverse');
+        } else {
+            cmd.noAudio();
+        }
+
+        cmd.outputOptions(outOpts)
             .save(outputPath)
             .on('end', () => resolve(outputPath))
             .on('error', (err) => reject(err));
@@ -600,6 +1129,194 @@ function convertWebpToPng(inputPath, outputPath) {
             .save(outputPath)
             .on('end', () => resolve(outputPath))
             .on('error', (err) => reject(err));
+    });
+}
+
+// === KONVERSI STIKER ANIMASI / SOUND STICKER KE VIDEO MP4 ===
+function convertAnimatedWebpToMp4(webpPath, outputMp4Path, audioPath = null) {
+    return new Promise((resolve, reject) => {
+        const framesDir = path.join(__dirname, `tovid_frames_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
+        fs.mkdirSync(framesDir, { recursive: true });
+
+        const cleanupFrames = () => {
+            try {
+                if (fs.existsSync(framesDir)) {
+                    fs.rmSync(framesDir, { recursive: true, force: true });
+                }
+            } catch {}
+        };
+
+        execFile('anim_dump', ['-folder', framesDir, '-prefix', 'frame_', webpPath], async (err) => {
+            if (err) {
+                cleanupFrames();
+                if (err.code === 'ENOENT') {
+                    reject(new Error('Paket libwebp belum terpasang di Termux. Jalankan: pkg install libwebp -y lalu coba .tovid lagi.'));
+                } else {
+                    reject(new Error(`Gagal mengekstrak frame stiker: ${err.message}`));
+                }
+                return;
+            }
+
+            try {
+                const frameFiles = fs
+                    .readdirSync(framesDir)
+                    .filter((f) => f.startsWith('frame_') && f.endsWith('.png'))
+                    .sort();
+
+                if (frameFiles.length === 0) {
+                    cleanupFrames();
+                    reject(new Error('Tidak ada frame gambar yang ditemukan di dalam stiker.'));
+                    return;
+                }
+
+                let fps = 10;
+                if (audioPath && fs.existsSync(audioPath)) {
+                    const audInfo = await getMediaInfo(audioPath);
+                    if (audInfo.rawDuration > 0 && frameFiles.length > 1) {
+                        fps = Math.min(30, Math.max(2, Math.round(frameFiles.length / audInfo.rawDuration)));
+                    }
+                }
+
+                const pattern = path.join(framesDir, 'frame_%04d.png');
+                const cmd = ffmpeg()
+                    .input(pattern)
+                    .inputOptions(['-framerate', String(fps)]);
+
+                const outOpts = [
+                    '-vf', 'pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+                    '-c:v', 'libx264',
+                    '-pix_fmt', 'yuv420p',
+                    '-preset', 'veryfast',
+                    '-crf', '23',
+                    '-movflags', '+faststart'
+                ];
+
+                if (audioPath && fs.existsSync(audioPath)) {
+                    cmd.input(audioPath);
+                    outOpts.push('-c:a', 'aac', '-b:a', '128k', '-shortest');
+                }
+
+                cmd.outputOptions(outOpts)
+                    .save(outputMp4Path)
+                    .on('end', () => {
+                        cleanupFrames();
+                        resolve(outputMp4Path);
+                    })
+                    .on('error', (ffErr) => {
+                        cleanupFrames();
+                        reject(ffErr);
+                    });
+            } catch (procErr) {
+                cleanupFrames();
+                reject(procErr);
+            }
+        });
+    });
+}
+
+// === UNDUH AUDIO LAGU VIA YT-DLP (MULTI-CLIENT FALLBACK + ERROR DETAIL) ===
+function runYtDlpAttempt(youtubeUrl, tempRaw, dir, basePrefix, extraArgs = []) {
+    return new Promise((resolve) => {
+        const args = [
+            '--no-playlist',
+            '--no-warnings',
+            '--geo-bypass',
+            '--socket-timeout', '20',
+            '--retries', '2',
+            ...extraArgs,
+            '-f', 'ba/b',
+            '--max-filesize', '25M',
+            '-o', tempRaw,
+            youtubeUrl
+        ];
+
+        execFile('yt-dlp', args, { timeout: 90000 }, (err, stdout, stderr) => {
+            const foundFile = fs.existsSync(dir)
+                ? fs.readdirSync(dir).find((f) => f.startsWith(basePrefix) && !f.endsWith('.part'))
+                : null;
+            const fullRawPath = foundFile ? path.join(dir, foundFile) : null;
+
+            if (!err && fullRawPath && fs.existsSync(fullRawPath) && fs.statSync(fullRawPath).size > 0) {
+                resolve({ ok: true, filePath: fullRawPath, stderr: '' });
+                return;
+            }
+
+            if (fullRawPath && fs.existsSync(fullRawPath)) {
+                try { fs.unlinkSync(fullRawPath); } catch {}
+            }
+
+            resolve({
+                ok: false,
+                code: err?.code || '',
+                stderr: String(stderr || err?.message || '').trim()
+            });
+        });
+    });
+}
+
+async function downloadSongAudioM4a(youtubeUrl, outputM4aPath) {
+    const tempRaw = outputM4aPath.replace(/\.m4a$/, '_raw.%(ext)s');
+    const tempPrefix = outputM4aPath.replace(/\.m4a$/, '_raw.');
+    const dir = path.dirname(outputM4aPath);
+    const basePrefix = path.basename(tempPrefix);
+
+    const cleanupLeftovers = () => {
+        try {
+            for (const f of fs.readdirSync(dir)) {
+                if (f.startsWith(basePrefix)) {
+                    fs.unlinkSync(path.join(dir, f));
+                }
+            }
+        } catch {}
+    };
+
+    let attempt = await runYtDlpAttempt(youtubeUrl, tempRaw, dir, basePrefix, []);
+
+    if (!attempt.ok && attempt.code !== 'ENOENT') {
+        cleanupLeftovers();
+        console.log('[WARN] Percobaan 1 yt-dlp gagal, mencoba klien cadangan (tv,android_vr)...');
+        attempt = await runYtDlpAttempt(youtubeUrl, tempRaw, dir, basePrefix, [
+            '--extractor-args', 'youtube:player_client=tv,android_vr'
+        ]);
+    }
+
+    if (!attempt.ok) {
+        cleanupLeftovers();
+        if (attempt.code === 'ENOENT') {
+            throw new Error('Paket yt-dlp belum terpasang di Termux. Jalankan: pkg install yt-dlp -y');
+        }
+        console.error('[DETAIL YT-DLP ERROR]:\n', attempt.stderr);
+        const lastErrorLine =
+            attempt.stderr
+                .split(/\r?\n/)
+                .map((l) => l.replace(/^ERROR:\s*/i, '').trim())
+                .filter(Boolean)
+                .pop() || 'Tidak ada respons dari server YouTube';
+
+        throw new Error(
+            `Gagal mengunduh dari YouTube (${lastErrorLine.slice(0, 140)}).\n_Tips: Jalankan *pkg upgrade yt-dlp -y* di Termux jika yt-dlp kedaluwarsa._`
+        );
+    }
+
+    const fullRawPath = attempt.filePath;
+    return new Promise((resolve, reject) => {
+        ffmpeg(fullRawPath)
+            .noVideo()
+            .audioCodec('aac')
+            .audioBitrate('128k')
+            .audioChannels(2)
+            .audioFrequency(44100)
+            .outputOptions(['-movflags', '+faststart'])
+            .toFormat('ipod')
+            .save(outputM4aPath)
+            .on('end', () => {
+                cleanupLeftovers();
+                resolve(outputM4aPath);
+            })
+            .on('error', (ffErr) => {
+                cleanupLeftovers();
+                reject(ffErr);
+            });
     });
 }
 
@@ -669,7 +1386,7 @@ async function startBot() {
             isPairingActive = false;
             if (pairingTimeout) clearInterval(pairingTimeout);
             try { rl.close(); } catch (e) {}
-            console.log(`\n[SUKSES] Bot WhatsApp aktif! Waktu: ${formatWib()}`);
+            console.log(`\n[SUKSES] Bot WhatsApp aktif! Mode: ${botSettings.adminOnly ? 'ADMIN ONLY' : 'PUBLIC'} | Waktu: ${formatWib()}`);
         }
         if (connection === 'close') {
             activeSock = null;
@@ -682,6 +1399,8 @@ async function startBot() {
 
     async function handleIncomingMessage(msg, isEdited = false) {
         if (!msg || !msg.message) return;
+
+        if (!isEdited && msg.key?.id && botSentIds.has(msg.key.id)) return;
 
         const remoteJid = msg.key?.remoteJid;
         if (!remoteJid || remoteJid === 'status@broadcast') return;
@@ -703,34 +1422,68 @@ async function startBot() {
             Boolean(msg.key.fromMe) ||
             (senderDigits !== '' && (senderDigits === botDigits || senderDigits === botLidDigits));
 
+        // === FILTER MODE .admin / .public ===
+        if (botSettings.adminOnly && !isOwner) {
+            return;
+        }
+
         const remoteDigits = extractDigits(remoteJid);
         const isSelfChat =
             !isGroup &&
             (remoteDigits === botDigits || remoteDigits === botLidDigits);
 
-        const messageType = Object.keys(msg.message)[0];
-        const quotedMsg = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
-        const quotedType = quotedMsg ? Object.keys(quotedMsg)[0] : null;
+        const unwrappedMain = unwrapMessageContainer(msg.message);
+        const ctxInfo = getContextInfo(unwrappedMain);
+        const unwrappedQuoted = unwrapMessageContainer(ctxInfo?.quotedMessage);
 
         const caption =
-            msg.message.conversation ||
-            msg.message.extendedTextMessage?.text ||
-            msg.message.imageMessage?.caption ||
-            msg.message.videoMessage?.caption ||
+            unwrappedMain?.conversation ||
+            unwrappedMain?.extendedTextMessage?.text ||
+            unwrappedMain?.imageMessage?.caption ||
+            unwrappedMain?.videoMessage?.caption ||
+            unwrappedMain?.documentMessage?.caption ||
             '';
 
         const parts = caption.trim().split(/\s+/);
         const baseCmd = (parts[0] || '').toLowerCase();
 
+        // === PERINTAH KONTROL AKSES BOT (.admin & .public) ===
+        if (baseCmd === '.admin' || baseCmd === '.self') {
+            if (!isOwner) return;
+            botSettings.adminOnly = true;
+            saveSettings(botSettings);
+            const sent = await sock.sendMessage(
+                remoteJid,
+                { text: '🔒 *Mode Admin Aktif!*\nBot sekarang hanya merespons perintah dari kamu (Owner).' },
+                { quoted: msg }
+            );
+            trackBotSentId(sent?.key?.id);
+            return;
+        }
+
+        if (baseCmd === '.public') {
+            if (!isOwner) return;
+            botSettings.adminOnly = false;
+            saveSettings(botSettings);
+            const sent = await sock.sendMessage(
+                remoteJid,
+                { text: '🌐 *Mode Public Aktif!*\nBot sekarang dapat digunakan kembali oleh semua orang.' },
+                { quoted: msg }
+            );
+            trackBotSentId(sent?.key?.id);
+            return;
+        }
+
         // === FITUR PESAN TERJADWAL (KHUSUS OWNER) ===
         if (baseCmd === '.jam') {
             if (!isOwner) return;
             const activeCount = schedules.filter((j) => j.status === 'ACTIVE').length;
-            await sock.sendMessage(
+            const sent = await sock.sendMessage(
                 remoteJid,
                 { text: `🕒 *Waktu Realtime Bot:*\n${formatWib()}\nAntrean jadwal aktif: *${activeCount}*` },
                 { quoted: msg }
             );
+            trackBotSentId(sent?.key?.id);
             return;
         }
 
@@ -739,7 +1492,7 @@ async function startBot() {
             const rawBody = caption.slice(parts[0].length).trim();
 
             if (!rawBody) {
-                await sock.sendMessage(
+                const sent = await sock.sendMessage(
                     remoteJid,
                     {
                         text:
@@ -756,6 +1509,7 @@ async function startBot() {
                     },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
@@ -764,33 +1518,36 @@ async function startBot() {
 
             if (!form.nomor || !form.waktu || !form.pesan) {
                 await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                await sock.sendMessage(
+                const sent = await sock.sendMessage(
                     remoteJid,
                     { text: `⚠️ *Formulir belum lengkap!*\nPastikan mengisi *Nomor:*, *Waktu:*, dan *Pesan:*.\nKetik *.jadwal* tanpa teks untuk templat kosong.` },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
             const targetTs = parseScheduleTime(form.waktu);
             if (!targetTs) {
                 await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                await sock.sendMessage(
+                const sent = await sock.sendMessage(
                     remoteJid,
                     { text: `❌ *Format Waktu tidak valid atau sudah lewat!*\nGunakan: *12:30*, *27-11-2026 07:00*, atau *+15m* / *+2h*` },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
             const countMatch = form.jumlah.match(/^(\d+)(?::(\d+))?$/);
             if (!countMatch) {
                 await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                await sock.sendMessage(
+                const sent = await sock.sendMessage(
                     remoteJid,
                     { text: '❌ *Format Jumlah salah!* Contoh: *1*, *3* (jeda 5 detik), atau *3:60*.' },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
@@ -799,11 +1556,12 @@ async function startBot() {
 
             if (totalCount < 1 || totalCount > 15 || intervalSec < 3) {
                 await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                await sock.sendMessage(
+                const sent = await sock.sendMessage(
                     remoteJid,
                     { text: '❌ Jumlah harus *1–15 pesan* dan jeda minimal *3 detik*.' },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
@@ -817,7 +1575,8 @@ async function startBot() {
                 const cleanNum = normalizePhoneNumber(form.nomor);
                 if (cleanNum.length < 9) {
                     await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                    await sock.sendMessage(remoteJid, { text: '❌ *Nomor:* tidak valid.' }, { quoted: msg });
+                    const sent = await sock.sendMessage(remoteJid, { text: '❌ *Nomor:* tidak valid.' }, { quoted: msg });
+                    trackBotSentId(sent?.key?.id);
                     return;
                 }
 
@@ -825,11 +1584,12 @@ async function startBot() {
                     const [waCheck] = await sock.onWhatsApp(cleanNum);
                     if (!waCheck || !waCheck.exists) {
                         await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                        await sock.sendMessage(
+                        const sent = await sock.sendMessage(
                             remoteJid,
                             { text: `❌ Nomor *${cleanNum}* tidak terdaftar di WhatsApp.` },
                             { quoted: msg }
                         );
+                        trackBotSentId(sent?.key?.id);
                         return;
                     }
                     targetJid = waCheck.jid;
@@ -865,7 +1625,7 @@ async function startBot() {
             saveSchedules(schedules);
 
             const sisaWaktu = formatCountdown(targetTs - Date.now());
-            await sock.sendMessage(
+            const sent = await sock.sendMessage(
                 remoteJid,
                 {
                     text:
@@ -879,6 +1639,7 @@ async function startBot() {
                 },
                 { quoted: msg }
             );
+            trackBotSentId(sent?.key?.id);
             await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
             return;
         }
@@ -887,11 +1648,12 @@ async function startBot() {
             if (!isOwner) return;
             const activeJobs = schedules.filter((j) => j.status === 'ACTIVE');
             if (activeJobs.length === 0) {
-                await sock.sendMessage(
+                const sent = await sock.sendMessage(
                     remoteJid,
                     { text: `📭 Tidak ada jadwal aktif saat ini.\nWaktu sekarang: *${formatWib()}*` },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
@@ -906,7 +1668,7 @@ async function startBot() {
                 );
             });
 
-            await sock.sendMessage(
+            const sent = await sock.sendMessage(
                 remoteJid,
                 {
                     text:
@@ -917,6 +1679,7 @@ async function startBot() {
                 },
                 { quoted: msg }
             );
+            trackBotSentId(sent?.key?.id);
             return;
         }
 
@@ -924,18 +1687,20 @@ async function startBot() {
             if (!isOwner) return;
             const arg = (parts[1] || '').replace('#', '').toLowerCase();
             if (!arg) {
-                await sock.sendMessage(
+                const sent = await sock.sendMessage(
                     remoteJid,
                     { text: '⚠️ Masukkan ID jadwal atau *all*.\nContoh: *.stopjadwal 1* atau *.stopjadwal all*' },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
             if (arg === 'all') {
                 const activeJobs = schedules.filter((j) => j.status === 'ACTIVE');
                 if (activeJobs.length === 0) {
-                    await sock.sendMessage(remoteJid, { text: '📭 Tidak ada jadwal aktif untuk dihentikan.' }, { quoted: msg });
+                    const sent = await sock.sendMessage(remoteJid, { text: '📭 Tidak ada jadwal aktif untuk dihentikan.' }, { quoted: msg });
+                    trackBotSentId(sent?.key?.id);
                     return;
                 }
                 const stopTime = formatWib();
@@ -944,25 +1709,28 @@ async function startBot() {
                     j.logs.push(`${stopTime} - Dihentikan manual (${j.sentCount}/${j.totalCount})`);
                 }
                 saveSchedules(schedules);
-                await sock.sendMessage(remoteJid, { text: `🛑 *${activeJobs.length} jadwal aktif* berhasil dihentikan.` }, { quoted: msg });
+                const sent = await sock.sendMessage(remoteJid, { text: `🛑 *${activeJobs.length} jadwal aktif* berhasil dihentikan.` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
             const targetId = Number(arg);
             const job = schedules.find((j) => j.id === targetId && j.status === 'ACTIVE');
             if (!job) {
-                await sock.sendMessage(remoteJid, { text: `❌ Jadwal aktif *#${arg}* tidak ditemukan.` }, { quoted: msg });
+                const sent = await sock.sendMessage(remoteJid, { text: `❌ Jadwal aktif *#${arg}* tidak ditemukan.` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
             job.status = 'STOPPED';
             job.logs.push(`${formatWib()} - Dihentikan manual (${job.sentCount}/${job.totalCount})`);
             saveSchedules(schedules);
-            await sock.sendMessage(
+            const sent = await sock.sendMessage(
                 remoteJid,
                 { text: `🛑 *Jadwal #${job.id}* (${job.targetLabel}) dihentikan pada progres *${job.sentCount}/${job.totalCount}*.` },
                 { quoted: msg }
             );
+            trackBotSentId(sent?.key?.id);
             return;
         }
 
@@ -970,7 +1738,8 @@ async function startBot() {
             if (!isOwner) return;
             const pastJobs = schedules.filter((j) => j.status !== 'ACTIVE').slice(-10).reverse();
             if (pastJobs.length === 0) {
-                await sock.sendMessage(remoteJid, { text: '📭 Belum ada riwayat pesan terjadwal.' }, { quoted: msg });
+                const sent = await sock.sendMessage(remoteJid, { text: '📭 Belum ada riwayat pesan terjadwal.' }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
@@ -980,11 +1749,12 @@ async function startBot() {
                 return `${icon} *#${j.id}* → ${j.targetLabel} (${j.sentCount}/${j.totalCount})\n   ${lastLog}`;
             });
 
-            await sock.sendMessage(
+            const sent = await sock.sendMessage(
                 remoteJid,
                 { text: `📜 *Riwayat 10 Jadwal Terakhir*\n\n${lines.join('\n\n')}\n\n_Ketik .hapusriwayat untuk membersihkan._` },
                 { quoted: msg }
             );
+            trackBotSentId(sent?.key?.id);
             return;
         }
 
@@ -994,7 +1764,8 @@ async function startBot() {
             schedules = schedules.filter((j) => j.status === 'ACTIVE');
             saveSchedules(schedules);
             const deleted = before - schedules.length;
-            await sock.sendMessage(remoteJid, { text: `🗑️ *${deleted} riwayat jadwal* dibersihkan.` }, { quoted: msg });
+            const sent = await sock.sendMessage(remoteJid, { text: `🗑️ *${deleted} riwayat jadwal* dibersihkan.` }, { quoted: msg });
+            trackBotSentId(sent?.key?.id);
             return;
         }
 
@@ -1002,25 +1773,42 @@ async function startBot() {
 
         // === MENU UTAMA ===
         if (baseCmd === '.menu') {
+            const modeBadge = botSettings.adminOnly ? '🔒 Admin Only' : '🌐 Public';
             let menuText =
-                `*BOT SOUND STICKER*\n\n` +
-                `*1. Pembuat Stiker:*\n` +
-                `• *.s* → Foto/video/stiker jadi stiker (auto transparan)\n` +
-                `• *.sa* → Video jadi Sound Sticker bersuara\n` +
-                `• *Opsi Potong:* tengah, atas, bawah, kiri, kanan\n` +
-                `• *Opsi Durasi:* tambah detik (maks 30s), misal: *.sa 8s*\n` +
-                `• *Opsi Volume:* tambah *vol <angka>*, misal: *.sa 10s vol 2*\n\n` +
-                `*2. Editor & Konverter Media:*\n` +
-                `• *.vol <angka>* → Ubah volume video atau Sound Sticker\n` +
-                `  _(Contoh: .vol 2 untuk 200%, .vol 15db untuk +15dB)_\n` +
-                `• *.wm Pack | Author* → Ubah watermark nama pack stiker\n` +
-                `• *.toimg* → Ubah stiker biasa jadi gambar PNG\n` +
-                `• *.tomp3* → Ambil audio MP3 dari video / Sound Sticker`;
+                `*BOT SOUND STICKER & MEDIA* (${modeBadge})\n\n` +
+                `*1. Pembuat Stiker & Meme:*\n` +
+                `• *.s* → Ubah foto/video/stiker jadi stiker (auto transparan)\n` +
+                `  _(Arah: tengah, atas, bawah, kiri, kanan | Potong: cut 5 6)_\n` +
+                `• *.meme <atas> & <bawah>* → Buat stiker meme dari foto\n` +
+                `  _(Contoh: .meme KETIKA BESOK & MASIH HARI SENIN)_\n` +
+                `• *.sa* → Ubah video jadi Sound Sticker bersuara\n` +
+                `• *.sa* _(Foto + Audio/VN)_ → Kirim foto sambil balas VN/audio, atau balas foto dengan VN/audio ber-caption *.sa*\n` +
+                `• *.sa tengah cut 5 6 efek bass vol max* → Gabungan crop, potong durasi, efek suara & volume\n` +
+                `  _(Opsi volume: vol 2, vol 15db, vol max, vol 0.5)_\n\n` +
+                `💡 *Tips Suara Keras:*\n` +
+                `Gunakan tombol *Teruskan (Forward)* atau *Beri Bintang* saat mengirim ulang Sound Sticker agar suaranya tetap keras (jika disimpan ke Favorit, WhatsApp otomatis mengecilkan volumenya).\n\n` +
+                `*2. Pemutar Lagu & Pengubah Suara:*\n` +
+                `• *.lagu <judul>* / *.play <judul>* → Cari lagu & tampilkan 5 pilihan\n` +
+                `• *.1* – *.5* → Pilih nomor lagu dari hasil pencarian\n` +
+                `• *.efek <jenis>* → Ubah suara pada VN, audio, atau video _(bisa juga dipakai di .sa)_\n` +
+                `  _(Pilihan: bass, tupai, slow, gema, robot)_\n` +
+                `• *.vol <angka>* → Ubah volume video atau audio/VN\n` +
+                `  _(Contoh: .vol 2, .vol 15db, .vol max, .vol 0.5)_\n\n` +
+                `*3. Editor & Konversi Media:*\n` +
+                `• *.reverse* → Putar balik (rewind) video atau VN/audio beserta suaranya\n` +
+                `• *.cut <mulai> <durasi>* → Potong bagian video/audio _(contoh: .cut 10 6 atau .cut 1:15 8)_\n` +
+                `• *.tomp3* → Ambil audio dari video\n` +
+                `• *.tovid* → Ubah stiker bergerak (termasuk Sound Sticker) jadi video MP4\n` +
+                `• *.toimg* → Ubah stiker diam jadi gambar PNG`;
 
             if (isOwner && isSelfChat) {
                 menuText +=
                     `\n\n━━━━━━━━━━━━━━━━━━\n` +
-                    `👑 *MENU KHUSUS OWNER*\n\n` +
+                    `👑 *MENU KHUSUS OWNER* _(hanya tampil di Self-Chat)_\n\n` +
+                    `*Kontrol Akses & Watermark:*\n` +
+                    `• *.admin* → Kunci bot (hanya kamu yang bisa pakai)\n` +
+                    `• *.public* → Buka akses bot untuk semua orang\n` +
+                    `• *.wm Pack | Author* → Ubah watermark nama pack stiker\n\n` +
                     `*Pesan Terjadwal & Sistem:*\n` +
                     `• *.jadwal* 0812xxx, 12:30, 1, pesan\n` +
                     `  _(Atau ketik .jadwal saja lalu Edit pesanmu)_\n` +
@@ -1032,7 +1820,8 @@ async function startBot() {
                     `• *.ping* → Cek kecepatan respons & RAM Termux`;
             }
 
-            await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
+            const sent = await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
+            trackBotSentId(sent?.key?.id);
             return;
         }
 
@@ -1046,41 +1835,197 @@ async function startBot() {
             const upMins = Math.floor((uptimeSec % 3600) / 60);
             const latency = Date.now() - startTick;
 
-            await sock.sendMessage(
+            const sent = await sock.sendMessage(
                 remoteJid,
                 {
                     text:
                         `⚡ *Status Bot Termux*\n` +
+                        `• Mode: *${botSettings.adminOnly ? 'Admin Only' : 'Public'}*\n` +
                         `• Respon: *${latency} ms*\n` +
                         `• Aktif selama: *${upHours} jam ${upMins} menit*\n` +
                         `• RAM Tersisa: *${freeMemMB} MB / ${totalMemMB} MB*`
                 },
                 { quoted: msg }
             );
+            trackBotSentId(sent?.key?.id);
             return;
         }
 
-        const isValidMedia = (t) => ['imageMessage', 'videoMessage', 'stickerMessage'].includes(t);
-        const targetMedia = isValidMedia(messageType)
-            ? msg
-            : isValidMedia(quotedType)
-            ? { key: msg.key, message: quotedMsg }
-            : null;
+        // === PEMUTAR LAGU INTERAKTIF (.lagu / .play & .1 - .5) ===
+        const searchSessionKey = `${remoteJid}_${senderDigits || 'user'}`;
 
-        const isSticker = messageType === 'stickerMessage' || quotedType === 'stickerMessage';
+        if (baseCmd === '.lagu' || baseCmd === '.play') {
+            const query = caption.slice(parts[0].length).trim();
+            if (!query) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '🎵 Masukkan judul lagu yang ingin dicari.\nContoh: *.lagu Hindia Evaluasi*' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            try {
+                await sock.sendMessage(remoteJid, { react: { text: '🔎', key: msg.key } });
+                const result = await ytSearch(query);
+                const videos = (result?.videos || [])
+                    .filter((v) => v && v.url && v.seconds > 0 && v.seconds <= 600)
+                    .slice(0, 5);
+
+                if (videos.length === 0) {
+                    await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                    const sent = await sock.sendMessage(
+                        remoteJid,
+                        { text: `❌ Lagu *${query}* tidak ditemukan (atau durasi melebihi 10 menit).` },
+                        { quoted: msg }
+                    );
+                    trackBotSentId(sent?.key?.id);
+                    return;
+                }
+
+                songSearchSessions.set(searchSessionKey, {
+                    items: videos,
+                    expiresAt: Date.now() + SONG_SESSION_TTL_MS
+                });
+
+                const formattedList = videos
+                    .map((v, idx) => {
+                        const artistName = v.author?.name || 'Tidak diketahui';
+                        const durText = v.timestamp || `${v.seconds}d`;
+                        return `*${idx + 1}.* Nama: ${v.title}\n   Artis: ${artistName} | Durasi: ${durText}`;
+                    })
+                    .join('\n\n');
+
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                        text:
+                            `🔎 *Search: ${query}*\n\n` +
+                            `${formattedList}\n\n` +
+                            `_Ketik *.1* sampai *.${videos.length}* untuk memilih (berlaku 2 menit)._`
+                    },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+            } catch (err) {
+                console.error('Detail Error .lagu:', err);
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .lagu: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+            }
+            return;
+        }
+
+        const choiceMatch = baseCmd.match(/^\.([1-5])$/);
+        if (choiceMatch) {
+            const session = songSearchSessions.get(searchSessionKey);
+            if (!session) return;
+
+            if (Date.now() > session.expiresAt) {
+                songSearchSessions.delete(searchSessionKey);
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⌛ Sesi pencarian lagu sudah habis (2 menit). Silakan cari ulang dengan *.lagu <judul>*.' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            const idx = Number(choiceMatch[1]) - 1;
+            const chosen = session.items[idx];
+            if (!chosen) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: `⚠️ Pilihan hanya tersedia dari *.1* sampai *.${session.items.length}*.` },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            songSearchSessions.delete(searchSessionKey);
+            const stamp = Date.now();
+            const tempSongM4a = path.join(__dirname, `song_${stamp}.m4a`);
+
+            try {
+                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                console.log(`[PROSES] Mengunduh lagu: ${chosen.title} (${chosen.url})`);
+
+                await downloadSongAudioM4a(chosen.url, tempSongM4a);
+
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                        audio: fs.readFileSync(tempSongM4a),
+                        mimetype: 'audio/mp4',
+                        ptt: false,
+                        seconds: chosen.seconds || undefined
+                    },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                rememberMediaMessage(sent);
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+                console.log(`[SELESAI] Lagu terkirim: ${chosen.title}`);
+            } catch (err) {
+                console.error('Detail Error unduh lagu:', err);
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error memutar lagu: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+            } finally {
+                if (fs.existsSync(tempSongM4a)) fs.unlinkSync(tempSongM4a);
+            }
+            return;
+        }
+
+        // === EKSTRAKSI MEDIA LENGKAP (MAIN + QUOTED + MEDIA STORE CACHE) ===
+        const { cropMode, volumeFilter, volumeLabel, effectObj, cutStart, cutDuration } = parseStickerArgs(parts.slice(1));
+
+        const mainExtracted = extractMediaFromUnwrapped(unwrappedMain);
+        const quotedExtracted = extractMediaFromUnwrapped(unwrappedQuoted);
+        const quotedId = ctxInfo?.stanzaId || '';
+        const cachedQuoted = quotedId ? mediaStore.get(quotedId) : null;
+
+        const mainMediaObj = mainExtracted ? { ...mainExtracted, key: msg.key } : null;
+
+        let quotedMediaObj = null;
+        if (cachedQuoted && (cachedQuoted.mediaData?.url || cachedQuoted.mediaData?.directPath)) {
+            quotedMediaObj = {
+                type: quotedExtracted?.type || cachedQuoted.type,
+                mediaData: { ...(quotedExtracted?.mediaData || {}), ...cachedQuoted.mediaData },
+                key: cachedQuoted.key || {
+                    remoteJid,
+                    id: quotedId,
+                    fromMe: ctxInfo?.participant ? extractDigits(ctxInfo.participant) === botDigits : msg.key.fromMe,
+                    participant: ctxInfo?.participant
+                }
+            };
+        } else if (quotedExtracted) {
+            quotedMediaObj = {
+                ...quotedExtracted,
+                key: {
+                    remoteJid,
+                    id: quotedId || msg.key.id,
+                    fromMe: ctxInfo?.participant ? extractDigits(ctxInfo.participant) === botDigits : msg.key.fromMe,
+                    participant: ctxInfo?.participant
+                }
+            };
+        }
+
+        const activeMedia = mainMediaObj || quotedMediaObj;
+
+        const isSticker = activeMedia?.type === 'stickerMessage';
+        const isAudio = activeMedia?.type === 'audioMessage';
         const isVideo =
-            messageType === 'videoMessage' ||
-            quotedType === 'videoMessage' ||
-            Boolean(msg.message.stickerMessage?.isAnimated || quotedMsg?.stickerMessage?.isAnimated);
-
-        const stickerObj = msg.message.stickerMessage || quotedMsg?.stickerMessage;
-        const hasEmbeddedAudio = Boolean(stickerObj?.audioMessage?.url || stickerObj?.audioMessage?.directPath);
-
-        const { cropMode, customSeconds, volumeFilter, volumeLabel } = parseStickerArgs(parts.slice(1));
+            activeMedia?.type === 'videoMessage' ||
+            Boolean(activeMedia?.mediaData?.isAnimated);
 
         // === PERINTAH .s ===
         if (baseCmd === '.s') {
-            if (!targetMedia) {
+            if (!activeMedia || isAudio) {
                 await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
                 return;
             }
@@ -1091,23 +2036,39 @@ async function startBot() {
             const tempWebp = path.join(__dirname, `out_${stamp}.webp`);
 
             try {
+                console.log(`[PROSES] Membuat stiker .s (mode: ${cropMode}, video: ${isVideo})...`);
                 await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
 
-                const buffer = await downloadMediaMessage(targetMedia, 'buffer', {});
+                const buffer = await safeDownloadMedia(sock, activeMedia);
                 fs.writeFileSync(tempIn, buffer);
 
-                const { duration, autoCrop } = await getMediaInfo(tempIn);
-                const finalDuration = customSeconds ? Math.min(30, customSeconds) : duration;
+                const info = await getMediaInfo(tempIn);
+                const trim = isVideo
+                    ? resolveTrimRange(info.rawDuration, cutStart, cutDuration, 30)
+                    : { startSec: 0, durationSec: 1, ceilSeconds: 1 };
 
-                await renderWebp(tempIn, tempWebp, isVideo, finalDuration, cropMode, autoCrop);
+                await renderWebp(
+                    tempIn,
+                    tempWebp,
+                    isVideo,
+                    trim.ceilSeconds,
+                    cropMode,
+                    info.autoCrop,
+                    trim.startSec,
+                    1.0
+                );
                 const finalSticker = addStickerExif(fs.readFileSync(tempWebp));
 
-                await sock.sendMessage(remoteJid, { sticker: finalSticker }, { quoted: msg });
+                const sent = await sock.sendMessage(remoteJid, { sticker: finalSticker }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+                rememberMediaMessage(sent);
                 await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+                console.log('[SELESAI] Stiker .s terkirim!');
             } catch (err) {
                 console.error('Detail Error .s:', err);
                 await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                await sock.sendMessage(remoteJid, { text: `Error .s: ${err.message}` }, { quoted: msg });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .s: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
             } finally {
                 if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
                 if (fs.existsSync(tempWebp)) fs.unlinkSync(tempWebp);
@@ -1115,10 +2076,197 @@ async function startBot() {
             return;
         }
 
-        // === PERINTAH .sa (DENGAN DURASI & VOLUME KUSTOM) ===
-        if (baseCmd === '.sa') {
-            if (!targetMedia || !isVideo || isSticker) {
+        // === PERINTAH .meme <atas> & <bawah> (STIKER MEME DARI FOTO) ===
+        if (baseCmd === '.meme') {
+            const rawMemeText = caption.slice(parts[0].length).trim();
+            if (!rawMemeText) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                        text:
+                            '⚠️ Masukkan teks meme dengan pemisah *&*.\nContoh:\n' +
+                            '• *.meme KETIKA BESOK & MASIH HARI SENIN*\n' +
+                            '• *.meme TEKS ATAS SAJA*\n' +
+                            '• *.meme & TEKS BAWAH SAJA*'
+                    },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            const isStaticImg =
+                activeMedia &&
+                (activeMedia.type === 'imageMessage' ||
+                    (activeMedia.type === 'stickerMessage' && !activeMedia.mediaData?.isAnimated));
+
+            if (!isStaticImg) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⚠️ Kirim atau balas *foto* (atau stiker diam) dengan perintah *.meme <atas> & <bawah>*.' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            let topText = '';
+            let bottomText = '';
+            if (rawMemeText.includes('&')) {
+                const ampIdx = rawMemeText.indexOf('&');
+                topText = rawMemeText.slice(0, ampIdx).trim();
+                bottomText = rawMemeText.slice(ampIdx + 1).trim();
+            } else {
+                topText = rawMemeText.trim();
+            }
+
+            if (!topText && !bottomText) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⚠️ Teks meme tidak boleh kosong.' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            const stamp = Date.now();
+            const ext = activeMedia.type === 'stickerMessage' ? 'webp' : 'jpg';
+            const tempIn = path.join(__dirname, `meme_in_${stamp}.${ext}`);
+            const tempWebp = path.join(__dirname, `meme_out_${stamp}.webp`);
+
+            try {
+                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                const imgBuf = await safeDownloadMedia(sock, activeMedia);
+                fs.writeFileSync(tempIn, imgBuf);
+
+                await renderMemeWebp(tempIn, tempWebp, topText, bottomText, stamp);
+                const finalSticker = addStickerExif(fs.readFileSync(tempWebp));
+
+                const sent = await sock.sendMessage(remoteJid, { sticker: finalSticker }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+                rememberMediaMessage(sent);
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+            } catch (err) {
+                console.error('Detail Error .meme:', err);
                 await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .meme: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+            } finally {
+                if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
+                if (fs.existsSync(tempWebp)) fs.unlinkSync(tempWebp);
+            }
+            return;
+        }
+
+        // === PERINTAH .sa (VIDEO -> SOUND STICKER, ATAU FOTO + AUDIO/VN -> SOUND STICKER) ===
+        if (baseCmd === '.sa') {
+            const isStaticImageMedia = (m) =>
+                m && (m.type === 'imageMessage' || (m.type === 'stickerMessage' && !m.mediaData?.isAnimated));
+            const isSoundSourceMedia = (m) =>
+                m && (m.type === 'audioMessage' || m.type === 'videoMessage');
+
+            let photoPair = null;
+            if (isStaticImageMedia(mainMediaObj) && isSoundSourceMedia(quotedMediaObj)) {
+                photoPair = { imageMedia: mainMediaObj, soundMedia: quotedMediaObj };
+            } else if (isSoundSourceMedia(mainMediaObj) && isStaticImageMedia(quotedMediaObj)) {
+                photoPair = { imageMedia: quotedMediaObj, soundMedia: mainMediaObj };
+            }
+
+            // JALUR A: SOUND STICKER DARI FOTO + AUDIO/VN
+            if (photoPair) {
+                const stamp = Date.now();
+                const imgExt = photoPair.imageMedia.type === 'stickerMessage' ? 'webp' : 'jpg';
+                const tempImg = path.join(__dirname, `sa_img_${stamp}.${imgExt}`);
+                const tempSnd = path.join(__dirname, `sa_snd_${stamp}.media`);
+                const tempWebp = path.join(__dirname, `sa_out_${stamp}.webp`);
+                const tempM4a = path.join(__dirname, `sa_aud_${stamp}.m4a`);
+
+                try {
+                    await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                    const [imgBuf, sndBuf] = await Promise.all([
+                        safeDownloadMedia(sock, photoPair.imageMedia),
+                        safeDownloadMedia(sock, photoPair.soundMedia)
+                    ]);
+                    fs.writeFileSync(tempImg, imgBuf);
+                    fs.writeFileSync(tempSnd, sndBuf);
+
+                    const [imgInfo, sndInfo] = await Promise.all([
+                        getMediaInfo(tempImg),
+                        getMediaInfo(tempSnd)
+                    ]);
+
+                    if (!sndInfo.hasAudio) {
+                        throw new Error('Media suara yang dipilih tidak memiliki audio.');
+                    }
+
+                    const trim = resolveTrimRange(sndInfo.rawDuration, cutStart, cutDuration, 30);
+                    const speedRatio = effectObj?.speedRatio || 1.0;
+                    const finalAudSeconds = Math.min(30, Math.max(1, Math.ceil(trim.durationSec / speedRatio)));
+
+                    const audioFilterChain = composeAudioFilterChain({
+                        effectObj,
+                        volumeFilter,
+                        useDefaultLoud: true
+                    });
+
+                    await renderAudioM4a(tempSnd, tempM4a, finalAudSeconds, audioFilterChain, trim.startSec);
+                    await renderAnimatedImageWebp(tempImg, tempWebp, finalAudSeconds, cropMode, imgInfo.autoCrop);
+
+                    const stickerBuffer = addStickerExif(fs.readFileSync(tempWebp), 'Sound Stickers', 'BotWA');
+                    const audioBuffer = fs.readFileSync(tempM4a);
+
+                    const uploadedSticker = await prepareWAMessageMedia(
+                        { sticker: stickerBuffer },
+                        { upload: sock.waUploadToServer }
+                    );
+
+                    const uploadedAudio = await prepareWAMessageMedia(
+                        {
+                            audio: audioBuffer,
+                            mimetype: 'audio/mp4',
+                            ptt: false,
+                            seconds: finalAudSeconds
+                        },
+                        { upload: sock.waUploadToServer }
+                    );
+
+                    uploadedSticker.stickerMessage.audioMessage = uploadedAudio.audioMessage;
+
+                    const waMsg = generateWAMessageFromContent(
+                        remoteJid,
+                        { stickerMessage: uploadedSticker.stickerMessage },
+                        { userJid: sock.user.id, quoted: msg }
+                    );
+
+                    await sock.relayMessage(remoteJid, waMsg.message, { messageId: waMsg.key.id });
+                    trackBotSentId(waMsg?.key?.id);
+                    rememberMediaMessage(waMsg);
+                    await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+                    console.log('[SELESAI] Sound Sticker Foto berhasil terkirim!');
+                } catch (err) {
+                    console.error('Detail Error .sa foto:', err);
+                    await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                    const sent = await sock.sendMessage(remoteJid, { text: `Error .sa foto: ${err.message}` }, { quoted: msg });
+                    trackBotSentId(sent?.key?.id);
+                } finally {
+                    if (fs.existsSync(tempImg)) fs.unlinkSync(tempImg);
+                    if (fs.existsSync(tempSnd)) fs.unlinkSync(tempSnd);
+                    if (fs.existsSync(tempWebp)) fs.unlinkSync(tempWebp);
+                    if (fs.existsSync(tempM4a)) fs.unlinkSync(tempM4a);
+                }
+                return;
+            }
+
+            // JALUR B: SOUND STICKER DARI VIDEO
+            if (!activeMedia || !isVideo || isSticker || isAudio) {
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⚠️ Kirim/balas *video* dengan *.sa*, atau kirim *foto* sambil membalas *VN/audio* dengan caption *.sa*.' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
@@ -1128,20 +2276,43 @@ async function startBot() {
             const tempM4a = path.join(__dirname, `sa_aud_${stamp}.m4a`);
 
             try {
+                console.log(`[PROSES] Mengunduh video untuk .sa (mode: ${cropMode}, efek: ${effectObj?.name || 'normal'}, vol: ${volumeLabel || 'auto-loud'})...`);
                 await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
 
-                const buffer = await downloadMediaMessage(targetMedia, 'buffer', {});
+                const buffer = await safeDownloadMedia(sock, activeMedia);
                 fs.writeFileSync(tempIn, buffer);
 
-                const { duration, autoCrop } = await getMediaInfo(tempIn);
-                const finalDuration = customSeconds ? Math.min(30, customSeconds) : duration;
+                const info = await getMediaInfo(tempIn);
+                if (!info.hasAudio) {
+                    throw new Error('Video ini tidak memiliki audio. Gunakan .s untuk stiker tanpa suara.');
+                }
 
-                console.log(`[PROSES] .sa mode=${cropMode}, durasi=${finalDuration}s, vol=${volumeLabel || 'normal'}`);
+                const trim = resolveTrimRange(info.rawDuration, cutStart, cutDuration, 30);
+                const speedRatio = effectObj?.speedRatio || 1.0;
+                const finalSeconds = Math.min(30, Math.max(1, Math.ceil(trim.durationSec / speedRatio)));
 
-                await renderWebp(tempIn, tempWebp, true, finalDuration, cropMode, autoCrop);
-                await renderAudioM4a(tempIn, tempM4a, finalDuration, volumeFilter);
+                const audioFilterChain = composeAudioFilterChain({
+                    effectObj,
+                    volumeFilter,
+                    useDefaultLoud: true
+                });
+
+                await renderWebp(
+                    tempIn,
+                    tempWebp,
+                    true,
+                    trim.ceilSeconds,
+                    cropMode,
+                    info.autoCrop,
+                    trim.startSec,
+                    speedRatio
+                );
+                await renderAudioM4a(tempIn, tempM4a, finalSeconds, audioFilterChain, trim.startSec);
 
                 const rawWebp = fs.readFileSync(tempWebp);
+                const sizeKB = Math.round(rawWebp.length / 1024);
+                console.log(`[INFO] Ukuran akhir WebP: ${sizeKB} KB`);
+
                 const stickerBuffer = addStickerExif(rawWebp, 'Sound Stickers', 'BotWA');
                 const audioBuffer = fs.readFileSync(tempM4a);
 
@@ -1155,7 +2326,7 @@ async function startBot() {
                         audio: audioBuffer,
                         mimetype: 'audio/mp4',
                         ptt: false,
-                        seconds: finalDuration
+                        seconds: finalSeconds
                     },
                     { upload: sock.waUploadToServer }
                 );
@@ -1169,11 +2340,15 @@ async function startBot() {
                 );
 
                 await sock.relayMessage(remoteJid, waMsg.message, { messageId: waMsg.key.id });
+                trackBotSentId(waMsg?.key?.id);
+                rememberMediaMessage(waMsg);
                 await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+                console.log('[SELESAI] Sound Sticker berhasil terkirim!');
             } catch (err) {
                 console.error('Detail Error .sa:', err);
                 await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                await sock.sendMessage(remoteJid, { text: `Error .sa: ${err.message}` }, { quoted: msg });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .sa: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
             } finally {
                 if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
                 if (fs.existsSync(tempWebp)) fs.unlinkSync(tempWebp);
@@ -1182,128 +2357,534 @@ async function startBot() {
             return;
         }
 
-        // === PERINTAH .vol (UBAH VOLUME VIDEO ATAU SOUND STICKER) ===
+        // === PERINTAH .reverse (PUTAR BALIK VIDEO & AUDIO/VN) ===
+        if (baseCmd === '.reverse' || baseCmd === '.rewind') {
+            if (!activeMedia || (!isVideo && !isAudio) || isSticker) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⚠️ Balas atau kirim *video* maupun *VN/audio* yang ingin diputar balik.' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            const stamp = Date.now();
+            if (isAudio) {
+                const tempIn = path.join(__dirname, `rev_aud_in_${stamp}.audio`);
+                const tempOut = path.join(__dirname, `rev_aud_out_${stamp}.m4a`);
+                try {
+                    await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                    const buf = await safeDownloadMedia(sock, activeMedia);
+                    fs.writeFileSync(tempIn, buf);
+
+                    const info = await getMediaInfo(tempIn);
+                    const revAudDur = Math.min(30, Math.max(1, info.rawDuration));
+
+                    await renderAudioM4a(tempIn, tempOut, revAudDur, 'areverse', 0);
+                    const isPtt = Boolean(activeMedia.mediaData?.ptt);
+                    const sent = await sock.sendMessage(
+                        remoteJid,
+                        {
+                            audio: fs.readFileSync(tempOut),
+                            mimetype: 'audio/mp4',
+                            ptt: isPtt
+                        },
+                        { quoted: msg }
+                    );
+                    trackBotSentId(sent?.key?.id);
+                    rememberMediaMessage(sent);
+                    await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+                } catch (err) {
+                    await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                    const sent = await sock.sendMessage(remoteJid, { text: `Error .reverse audio: ${err.message}` }, { quoted: msg });
+                    trackBotSentId(sent?.key?.id);
+                } finally {
+                    if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
+                    if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+                }
+                return;
+            }
+
+            const tempVidIn = path.join(__dirname, `rev_vid_in_${stamp}.mp4`);
+            const tempVidOut = path.join(__dirname, `rev_vid_out_${stamp}.mp4`);
+            try {
+                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                const buf = await safeDownloadMedia(sock, activeMedia);
+                fs.writeFileSync(tempVidIn, buf);
+
+                const info = await getMediaInfo(tempVidIn);
+                await renderVideoReverse(tempVidIn, tempVidOut, info.hasAudio, 15);
+
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                        video: fs.readFileSync(tempVidOut),
+                        caption: `⏪ Video berhasil diputar balik${info.rawDuration > 15 ? ' _(maksimal 15 detik pertama)_' : ''}!`
+                    },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                rememberMediaMessage(sent);
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+            } catch (err) {
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .reverse video: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+            } finally {
+                if (fs.existsSync(tempVidIn)) fs.unlinkSync(tempVidIn);
+                if (fs.existsSync(tempVidOut)) fs.unlinkSync(tempVidOut);
+            }
+            return;
+        }
+
+        // === PERINTAH .efek (PENGUBAH SUARA MANDIRI UNTUK VN, AUDIO, ATAU VIDEO) ===
+        if (baseCmd === '.efek' || baseCmd === '.effect') {
+            const parsedFx = parseVoiceEffect(parts[1]);
+            if (!parsedFx) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                        text:
+                            '⚠️ Pilih jenis efek suara:\n' +
+                            '• *.efek bass* (Bass Boost menggelegar)\n' +
+                            '• *.efek tupai* (Suara melengking cepat)\n' +
+                            '• *.efek slow* (Suara berat lambat)\n' +
+                            '• *.efek gema* (Gema ruangan)\n' +
+                            '• *.efek robot* (Suara robot)'
+                    },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            if (!activeMedia || (!isVideo && !isAudio) || isSticker) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⚠️ Balas atau kirim *VN/audio* maupun *video* yang ingin diubah suaranya.' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            const stamp = Date.now();
+            const finalChain = composeAudioFilterChain({ effectObj: parsedFx, volumeFilter });
+
+            if (isAudio) {
+                const tempIn = path.join(__dirname, `fx_aud_in_${stamp}.audio`);
+                const tempOut = path.join(__dirname, `fx_aud_out_${stamp}.m4a`);
+                try {
+                    await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                    const buf = await safeDownloadMedia(sock, activeMedia);
+                    fs.writeFileSync(tempIn, buf);
+
+                    await renderAudioM4a(tempIn, tempOut, null, finalChain, 0);
+                    const isPtt = Boolean(activeMedia.mediaData?.ptt);
+                    const sent = await sock.sendMessage(
+                        remoteJid,
+                        {
+                            audio: fs.readFileSync(tempOut),
+                            mimetype: 'audio/mp4',
+                            ptt: isPtt
+                        },
+                        { quoted: msg }
+                    );
+                    trackBotSentId(sent?.key?.id);
+                    rememberMediaMessage(sent);
+                    await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+                } catch (err) {
+                    await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                    const sent = await sock.sendMessage(remoteJid, { text: `Error .efek: ${err.message}` }, { quoted: msg });
+                    trackBotSentId(sent?.key?.id);
+                } finally {
+                    if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
+                    if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+                }
+                return;
+            }
+
+            const tempVidIn = path.join(__dirname, `fx_vid_in_${stamp}.mp4`);
+            const tempVidOut = path.join(__dirname, `fx_vid_out_${stamp}.mp4`);
+            try {
+                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                const buf = await safeDownloadMedia(sock, activeMedia);
+                fs.writeFileSync(tempVidIn, buf);
+
+                const info = await getMediaInfo(tempVidIn);
+                if (!info.hasAudio) {
+                    throw new Error('Video ini tidak memiliki audio.');
+                }
+
+                await renderVideoProcessed(tempVidIn, tempVidOut, {
+                    audioFilter: finalChain,
+                    speedRatio: parsedFx.speedRatio
+                });
+
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                        video: fs.readFileSync(tempVidOut),
+                        caption: `🎙️ Efek suara: *${parsedFx.label}*`
+                    },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                rememberMediaMessage(sent);
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+            } catch (err) {
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .efek video: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+            } finally {
+                if (fs.existsSync(tempVidIn)) fs.unlinkSync(tempVidIn);
+                if (fs.existsSync(tempVidOut)) fs.unlinkSync(tempVidOut);
+            }
+            return;
+        }
+
+        // === PERINTAH .cut (POTONG BAGIAN VIDEO / AUDIO SECARA MANDIRI) ===
+        if (baseCmd === '.cut' || baseCmd === '.potong') {
+            const startArg = parseTimeSeconds(parts[1]);
+            const durArg = parseTimeSeconds(parts[2]);
+
+            if (startArg === null) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⚠️ Format potong bagian:\n• *.cut 10 6* (mulai detik ke-10, ambil 6 detik)\n• *.cut 1:15 8* (mulai menit 1:15, ambil 8 detik)' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            if (!activeMedia || (!isVideo && !isAudio) || isSticker) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⚠️ Balas atau kirim *video* maupun *audio/VN* yang ingin dipotong.' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            const stamp = Date.now();
+            if (isAudio) {
+                const tempIn = path.join(__dirname, `cut_aud_in_${stamp}.audio`);
+                const tempOut = path.join(__dirname, `cut_aud_out_${stamp}.m4a`);
+                try {
+                    await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                    const buf = await safeDownloadMedia(sock, activeMedia);
+                    fs.writeFileSync(tempIn, buf);
+
+                    const info = await getMediaInfo(tempIn);
+                    const trim = resolveTrimRange(info.rawDuration, startArg, durArg, null);
+
+                    await renderAudioM4a(tempIn, tempOut, trim.durationSec, null, trim.startSec);
+                    const isPtt = Boolean(activeMedia.mediaData?.ptt);
+                    const sent = await sock.sendMessage(
+                        remoteJid,
+                        {
+                            audio: fs.readFileSync(tempOut),
+                            mimetype: 'audio/mp4',
+                            ptt: isPtt
+                        },
+                        { quoted: msg }
+                    );
+                    trackBotSentId(sent?.key?.id);
+                    rememberMediaMessage(sent);
+                    await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+                } catch (err) {
+                    await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                    const sent = await sock.sendMessage(remoteJid, { text: `Error .cut: ${err.message}` }, { quoted: msg });
+                    trackBotSentId(sent?.key?.id);
+                } finally {
+                    if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
+                    if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+                }
+                return;
+            }
+
+            const tempVidIn = path.join(__dirname, `cut_vid_in_${stamp}.mp4`);
+            const tempVidOut = path.join(__dirname, `cut_vid_out_${stamp}.mp4`);
+            try {
+                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                const buf = await safeDownloadMedia(sock, activeMedia);
+                fs.writeFileSync(tempVidIn, buf);
+
+                const info = await getMediaInfo(tempVidIn);
+                const trim = resolveTrimRange(info.rawDuration, startArg, durArg, null);
+
+                await renderVideoProcessed(tempVidIn, tempVidOut, {
+                    startSec: trim.startSec,
+                    durationSec: trim.durationSec
+                });
+
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                        video: fs.readFileSync(tempVidOut),
+                        caption: `✂️ Dipotong mulai *${startArg}d* (durasi *${Math.round(trim.durationSec)}d*)`
+                    },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                rememberMediaMessage(sent);
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+            } catch (err) {
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .cut video: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+            } finally {
+                if (fs.existsSync(tempVidIn)) fs.unlinkSync(tempVidIn);
+                if (fs.existsSync(tempVidOut)) fs.unlinkSync(tempVidOut);
+            }
+            return;
+        }
+
+        // === PERINTAH .vol (UNTUK VIDEO DAN AUDIO / VN, BUKAN STIKER) ===
         if (baseCmd === '.vol' || baseCmd === '.volume') {
             const rawVolArg = (parts[1] || '').toLowerCase();
             const parsedVol = parseVolumeToken(rawVolArg);
 
             if (!parsedVol) {
-                await sock.sendMessage(
+                const sent = await sock.sendMessage(
                     remoteJid,
-                    { text: '⚠️ Masukkan tingkat volume. Contoh:\n• *.vol 2* (2x lebih keras / 200%)\n• *.vol 15db* (naik +15dB)\n• *.vol 0.5* (kecilkan 50%)' },
+                    { text: '⚠️ Masukkan tingkat volume. Contoh:\n• *.vol 2* (2x lebih keras / 200%)\n• *.vol 15db* (naik +15dB)\n• *.vol max* (suara maksimal)\n• *.vol 0.5* (kecilkan 50%)' },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
-            if (!targetMedia || (!isVideo && !hasEmbeddedAudio)) {
-                await sock.sendMessage(
+            if (!activeMedia || (!isVideo && !isAudio) || isSticker) {
+                const sent = await sock.sendMessage(
                     remoteJid,
-                    { text: '⚠️ Balas video atau *Sound Sticker* yang ingin diubah volumenya.' },
+                    { text: '⚠️ Balas atau kirim *video* maupun *audio/VN* yang ingin diubah volumenya.' },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
             const stamp = Date.now();
-            await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
 
-            if (isSticker && hasEmbeddedAudio) {
-                const tempAudioIn = path.join(__dirname, `vol_aud_in_${stamp}.m4a`);
-                const tempAudioOut = path.join(__dirname, `vol_aud_out_${stamp}.m4a`);
+            if (isAudio) {
+                const tempAudIn = path.join(__dirname, `vol_aud_in_${stamp}.audio`);
+                const tempAudOut = path.join(__dirname, `vol_aud_out_${stamp}.m4a`);
 
                 try {
-                    const stickerBuf = await downloadMediaMessage(targetMedia, 'buffer', {});
-                    const audioMediaObj = { key: msg.key, message: { audioMessage: stickerObj.audioMessage } };
-                    const audioBuf = await downloadMediaMessage(audioMediaObj, 'buffer', {});
-                    fs.writeFileSync(tempAudioIn, audioBuf);
+                    await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                    const audBuf = await safeDownloadMedia(sock, activeMedia);
+                    fs.writeFileSync(tempAudIn, audBuf);
 
-                    const duration = stickerObj.audioMessage.seconds || 10;
-                    await renderAudioM4a(tempAudioIn, tempAudioOut, duration, parsedVol.filter);
+                    await renderAudioM4a(tempAudIn, tempAudOut, null, parsedVol.filter, 0);
 
-                    const uploadedSticker = await prepareWAMessageMedia(
-                        { sticker: stickerBuf },
-                        { upload: sock.waUploadToServer }
-                    );
-
-                    const uploadedAudio = await prepareWAMessageMedia(
+                    const isPtt = Boolean(activeMedia.mediaData?.ptt);
+                    const sent = await sock.sendMessage(
+                        remoteJid,
                         {
-                            audio: fs.readFileSync(tempAudioOut),
+                            audio: fs.readFileSync(tempAudOut),
                             mimetype: 'audio/mp4',
-                            ptt: false,
-                            seconds: duration
-                        },
-                        { upload: sock.waUploadToServer }
-                    );
-
-                    uploadedSticker.stickerMessage.audioMessage = uploadedAudio.audioMessage;
-
-                    const waMsg = generateWAMessageFromContent(
-                        remoteJid,
-                        { stickerMessage: uploadedSticker.stickerMessage },
-                        { userJid: sock.user.id, quoted: msg }
-                    );
-
-                    await sock.relayMessage(remoteJid, waMsg.message, { messageId: waMsg.key.id });
-                    await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
-                } catch (err) {
-                    await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                    await sock.sendMessage(remoteJid, { text: `Error .vol stiker: ${err.message}` }, { quoted: msg });
-                } finally {
-                    if (fs.existsSync(tempAudioIn)) fs.unlinkSync(tempAudioIn);
-                    if (fs.existsSync(tempAudioOut)) fs.unlinkSync(tempAudioOut);
-                }
-                return;
-            }
-
-            if (isVideo && !isSticker) {
-                const tempVidIn = path.join(__dirname, `vol_vid_in_${stamp}.mp4`);
-                const tempVidOut = path.join(__dirname, `vol_vid_out_${stamp}.mp4`);
-
-                try {
-                    const vidBuf = await downloadMediaMessage(targetMedia, 'buffer', {});
-                    fs.writeFileSync(tempVidIn, vidBuf);
-
-                    await renderVideoVolume(tempVidIn, tempVidOut, parsedVol.filter);
-
-                    await sock.sendMessage(
-                        remoteJid,
-                        {
-                            video: fs.readFileSync(tempVidOut),
-                            caption: `🔊 Volume diubah ke *${parsedVol.label}*`
+                            ptt: isPtt
                         },
                         { quoted: msg }
                     );
+                    trackBotSentId(sent?.key?.id);
+                    rememberMediaMessage(sent);
                     await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
                 } catch (err) {
+                    console.error('Detail Error .vol audio:', err);
                     await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                    await sock.sendMessage(remoteJid, { text: `Error .vol video: ${err.message}` }, { quoted: msg });
+                    const sent = await sock.sendMessage(remoteJid, { text: `Error .vol audio: ${err.message}` }, { quoted: msg });
+                    trackBotSentId(sent?.key?.id);
                 } finally {
-                    if (fs.existsSync(tempVidIn)) fs.unlinkSync(tempVidIn);
-                    if (fs.existsSync(tempVidOut)) fs.unlinkSync(tempVidOut);
+                    if (fs.existsSync(tempAudIn)) fs.unlinkSync(tempAudIn);
+                    if (fs.existsSync(tempAudOut)) fs.unlinkSync(tempAudOut);
                 }
                 return;
             }
+
+            const tempVidIn = path.join(__dirname, `vol_vid_in_${stamp}.mp4`);
+            const tempVidOut = path.join(__dirname, `vol_vid_out_${stamp}.mp4`);
+
+            try {
+                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                const vidBuf = await safeDownloadMedia(sock, activeMedia);
+                fs.writeFileSync(tempVidIn, vidBuf);
+
+                const { hasAudio } = await getMediaInfo(tempVidIn);
+                if (!hasAudio) {
+                    await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                    const sent = await sock.sendMessage(remoteJid, { text: '⚠️ Video ini tidak memiliki audio.' }, { quoted: msg });
+                    trackBotSentId(sent?.key?.id);
+                    return;
+                }
+
+                await renderVideoProcessed(tempVidIn, tempVidOut, { audioFilter: parsedVol.filter });
+
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                        video: fs.readFileSync(tempVidOut),
+                        caption: `🔊 Volume diubah ke *${parsedVol.label}*`
+                    },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                rememberMediaMessage(sent);
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+            } catch (err) {
+                console.error('Detail Error .vol video:', err);
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .vol video: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+            } finally {
+                if (fs.existsSync(tempVidIn)) fs.unlinkSync(tempVidIn);
+                if (fs.existsSync(tempVidOut)) fs.unlinkSync(tempVidOut);
+            }
+            return;
         }
 
-        // === PERINTAH .wm (UBAH WATERMARK PACK & AUTHOR STIKER) ===
+        // === PERINTAH .tomp3 (HANYA UNTUK VIDEO) ===
+        if (baseCmd === '.tomp3' || baseCmd === '.toaudio') {
+            if (!activeMedia || !isVideo || isSticker || isAudio) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⚠️ Balas atau kirim *video* yang ingin diambil audionya.' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            const stamp = Date.now();
+            const tempIn = path.join(__dirname, `tomp3_in_${stamp}.mp4`);
+            const tempM4a = path.join(__dirname, `tomp3_out_${stamp}.m4a`);
+
+            try {
+                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                const buf = await safeDownloadMedia(sock, activeMedia);
+                fs.writeFileSync(tempIn, buf);
+
+                const { hasAudio } = await getMediaInfo(tempIn);
+                if (!hasAudio) {
+                    await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                    const sent = await sock.sendMessage(remoteJid, { text: '⚠️ Video ini tidak memiliki audio.' }, { quoted: msg });
+                    trackBotSentId(sent?.key?.id);
+                    return;
+                }
+
+                await renderAudioM4a(tempIn, tempM4a, null, null, 0);
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                        audio: fs.readFileSync(tempM4a),
+                        mimetype: 'audio/mp4',
+                        ptt: false
+                    },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                rememberMediaMessage(sent);
+
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+            } catch (err) {
+                console.error('Detail Error .tomp3:', err);
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .tomp3: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+            } finally {
+                if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
+                if (fs.existsSync(tempM4a)) fs.unlinkSync(tempM4a);
+            }
+            return;
+        }
+
+        // === PERINTAH .tovid (STIKER ANIMASI / SOUND STICKER KE VIDEO MP4) ===
+        if (baseCmd === '.tovid' || baseCmd === '.tomp4') {
+            if (!isSticker || !activeMedia) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⚠️ Balas stiker bergerak (atau Sound Sticker) dengan perintah *.tovid*.' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            const stamp = Date.now();
+            const tempWebp = path.join(__dirname, `tovid_${stamp}.webp`);
+            const tempAud = path.join(__dirname, `tovid_aud_${stamp}.m4a`);
+            const tempMp4 = path.join(__dirname, `tovid_${stamp}.mp4`);
+
+            try {
+                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                const webpBuf = await safeDownloadMedia(sock, activeMedia);
+                fs.writeFileSync(tempWebp, webpBuf);
+
+                let hasExtractedAudio = false;
+                const embeddedAudio = activeMedia.mediaData?.audioMessage;
+                if (embeddedAudio && (embeddedAudio.url || embeddedAudio.directPath)) {
+                    try {
+                        const audBuf = await safeDownloadMedia(sock, {
+                            type: 'audioMessage',
+                            mediaData: embeddedAudio,
+                            key: activeMedia.key
+                        });
+                        fs.writeFileSync(tempAud, audBuf);
+                        hasExtractedAudio = true;
+                    } catch {}
+                }
+
+                await convertAnimatedWebpToMp4(tempWebp, tempMp4, hasExtractedAudio ? tempAud : null);
+
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                        video: fs.readFileSync(tempMp4),
+                        caption: hasExtractedAudio ? '🎬 Sound Sticker berhasil diubah ke video!' : '🎬 Stiker berhasil diubah ke video!'
+                    },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                rememberMediaMessage(sent);
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+            } catch (err) {
+                console.error('Detail Error .tovid:', err);
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .tovid: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+            } finally {
+                if (fs.existsSync(tempWebp)) fs.unlinkSync(tempWebp);
+                if (fs.existsSync(tempAud)) fs.unlinkSync(tempAud);
+                if (fs.existsSync(tempMp4)) fs.unlinkSync(tempMp4);
+            }
+            return;
+        }
+
+        // === PERINTAH .wm (KHUSUS OWNER - UBAH WATERMARK PACK & AUTHOR STIKER) ===
         if (baseCmd === '.wm') {
-            if (!isSticker || !targetMedia) {
-                await sock.sendMessage(
+            if (!isOwner) return;
+            if (!isSticker || !activeMedia) {
+                const sent = await sock.sendMessage(
                     remoteJid,
                     { text: '⚠️ Balas stiker yang ingin diubah namanya.\nContoh: *.wm Koleksi Saya | Budi*' },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
             const rawWm = caption.slice(parts[0].length).trim();
             if (!rawWm) {
-                await sock.sendMessage(
+                const sent = await sock.sendMessage(
                     remoteJid,
                     { text: '⚠️ Masukkan nama pack. Contoh: *.wm Nama Pack | Nama Pembuat*' },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
@@ -1313,54 +2894,30 @@ async function startBot() {
 
             try {
                 await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
-                const stickerBuf = await downloadMediaMessage(targetMedia, 'buffer', {});
+                const stickerBuf = await safeDownloadMedia(sock, activeMedia);
                 const updatedSticker = addStickerExif(stickerBuf, packName, authorName);
 
-                if (hasEmbeddedAudio) {
-                    const audioMediaObj = { key: msg.key, message: { audioMessage: stickerObj.audioMessage } };
-                    const audioBuf = await downloadMediaMessage(audioMediaObj, 'buffer', {});
-
-                    const uploadedSticker = await prepareWAMessageMedia(
-                        { sticker: updatedSticker },
-                        { upload: sock.waUploadToServer }
-                    );
-                    const uploadedAudio = await prepareWAMessageMedia(
-                        {
-                            audio: audioBuf,
-                            mimetype: 'audio/mp4',
-                            ptt: false,
-                            seconds: stickerObj.audioMessage.seconds || 10
-                        },
-                        { upload: sock.waUploadToServer }
-                    );
-                    uploadedSticker.stickerMessage.audioMessage = uploadedAudio.audioMessage;
-
-                    const waMsg = generateWAMessageFromContent(
-                        remoteJid,
-                        { stickerMessage: uploadedSticker.stickerMessage },
-                        { userJid: sock.user.id, quoted: msg }
-                    );
-                    await sock.relayMessage(remoteJid, waMsg.message, { messageId: waMsg.key.id });
-                } else {
-                    await sock.sendMessage(remoteJid, { sticker: updatedSticker }, { quoted: msg });
-                }
-
+                const sent = await sock.sendMessage(remoteJid, { sticker: updatedSticker }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+                rememberMediaMessage(sent);
                 await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
             } catch (err) {
                 await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                await sock.sendMessage(remoteJid, { text: `Error .wm: ${err.message}` }, { quoted: msg });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .wm: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
             }
             return;
         }
 
         // === PERINTAH .toimg (STIKER STATIS KE GAMBAR PNG) ===
         if (baseCmd === '.toimg') {
-            if (!isSticker || !targetMedia || isVideo) {
-                await sock.sendMessage(
+            if (!isSticker || !activeMedia || isVideo) {
+                const sent = await sock.sendMessage(
                     remoteJid,
                     { text: '⚠️ Balas stiker biasa (tidak bergerak) dengan perintah *.toimg*.' },
                     { quoted: msg }
                 );
+                trackBotSentId(sent?.key?.id);
                 return;
             }
 
@@ -1370,75 +2927,42 @@ async function startBot() {
 
             try {
                 await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
-                const buf = await downloadMediaMessage(targetMedia, 'buffer', {});
+                const buf = await safeDownloadMedia(sock, activeMedia);
                 fs.writeFileSync(tempWebp, buf);
 
                 await convertWebpToPng(tempWebp, tempPng);
-                await sock.sendMessage(remoteJid, { image: fs.readFileSync(tempPng) }, { quoted: msg });
+                const sent = await sock.sendMessage(remoteJid, { image: fs.readFileSync(tempPng) }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+                rememberMediaMessage(sent);
                 await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
             } catch (err) {
                 await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                await sock.sendMessage(remoteJid, { text: `Error .toimg: ${err.message}` }, { quoted: msg });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error .toimg: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
             } finally {
                 if (fs.existsSync(tempWebp)) fs.unlinkSync(tempWebp);
                 if (fs.existsSync(tempPng)) fs.unlinkSync(tempPng);
             }
             return;
         }
-
-        // === PERINTAH .tomp3 (EKSTRAK AUDIO DARI VIDEO / SOUND STICKER) ===
-        if (baseCmd === '.tomp3' || baseCmd === '.toaudio') {
-            if (!targetMedia || (!isVideo && !hasEmbeddedAudio)) {
-                await sock.sendMessage(
-                    remoteJid,
-                    { text: '⚠️ Balas video atau *Sound Sticker* untuk diambil audionya.' },
-                    { quoted: msg }
-                );
-                return;
-            }
-
-            const stamp = Date.now();
-            const tempIn = path.join(__dirname, `tomp3_in_${stamp}.mp4`);
-            const tempMp3 = path.join(__dirname, `tomp3_out_${stamp}.mp3`);
-
-            try {
-                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
-
-                let buf;
-                if (isSticker && hasEmbeddedAudio) {
-                    const audioMediaObj = { key: msg.key, message: { audioMessage: stickerObj.audioMessage } };
-                    buf = await downloadMediaMessage(audioMediaObj, 'buffer', {});
-                } else {
-                    buf = await downloadMediaMessage(targetMedia, 'buffer', {});
-                }
-
-                fs.writeFileSync(tempIn, buf);
-                await renderAudioMp3(tempIn, tempMp3, volumeFilter);
-
-                await sock.sendMessage(
-                    remoteJid,
-                    {
-                        audio: fs.readFileSync(tempMp3),
-                        mimetype: 'audio/mpeg',
-                        ptt: false
-                    },
-                    { quoted: msg }
-                );
-                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
-            } catch (err) {
-                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-                await sock.sendMessage(remoteJid, { text: `Error .tomp3: ${err.message}` }, { quoted: msg });
-            } finally {
-                if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
-                if (fs.existsSync(tempMp3)) fs.unlinkSync(tempMp3);
-            }
-            return;
-        }
     }
 
+    sock.ev.on('messaging-history.set', ({ messages }) => {
+        if (!Array.isArray(messages)) return;
+        let updated = false;
+        for (const m of messages) {
+            if (rememberMediaMessage(m, true)) updated = true;
+        }
+        if (updated) saveMediaStore();
+    });
+
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return;
-        await handleIncomingMessage(messages[0], false);
+        for (const m of messages) {
+            rememberMediaMessage(m);
+            if (type === 'notify') {
+                await handleIncomingMessage(m, false);
+            }
+        }
     });
 
     sock.ev.on('messages.update', async (updates) => {
