@@ -52,6 +52,59 @@ try {
             return w;
         };
 
+        let CachedProtoReader = null;
+        const standardStickerWire2 = new Set([1, 2, 3, 4, 5, 8, 12, 16, 17]);
+        const origDecode = StickerMsg.decode.bind(StickerMsg);
+        StickerMsg.decode = function (reader, length) {
+            const isRawBytes = reader instanceof Uint8Array;
+            if (!isRawBytes && reader && reader.constructor) {
+                CachedProtoReader = reader.constructor;
+            }
+            const startPos = isRawBytes ? 0 : reader.pos;
+            const msg = origDecode(reader, length);
+            try {
+                const buf = isRawBytes ? reader : reader.buf;
+                const endPos = isRawBytes ? (length === undefined ? reader.length : length) : reader.pos;
+                const ScanReader = isRawBytes ? CachedProtoReader : reader.constructor;
+                const seenFields = [];
+                if (buf && endPos > startPos && ScanReader) {
+                    const scanReader = new ScanReader(buf.subarray(startPos, endPos));
+                    while (scanReader.pos < scanReader.len) {
+                        const tag = scanReader.uint32();
+                        const fieldNo = tag >>> 3;
+                        const wireType = tag & 7;
+                        seenFields.push(`${fieldNo}:${wireType}`);
+                        if (wireType === 2 && !standardStickerWire2.has(fieldNo)) {
+                            const subLen = scanReader.uint32();
+                            const subEnd = scanReader.pos + subLen;
+                            try {
+                                const candidate = AudioMsg.decode(scanReader, subLen);
+                                if (fieldNo === 26 || (candidate && candidate.mediaKey && (candidate.url || candidate.directPath))) {
+                                    msg.audioMessage = candidate;
+                                }
+                            } catch {}
+                            scanReader.pos = subEnd;
+                        } else {
+                            scanReader.skipType(wireType);
+                        }
+                    }
+                }
+                if (seenFields.length > 0) {
+                    console.log('[STICKER PROTO FIELDS]', seenFields.join(', '), '| audioFound:', Boolean(msg.audioMessage));
+                }
+            } catch {}
+            return msg;
+        };
+
+        const origToObject = StickerMsg.toObject.bind(StickerMsg);
+        StickerMsg.toObject = function (message, options) {
+            const obj = origToObject(message, options);
+            if (message && message.audioMessage) {
+                obj.audioMessage = AudioMsg.toObject(message.audioMessage, options);
+            }
+            return obj;
+        };
+
         StickerMsg._audioPatched = true;
         console.log('[INFO] Binary Encoder StickerMessage.audioMessage (Field 26) berhasil di-patch!');
     }
@@ -184,6 +237,10 @@ function rememberMediaMessage(waMsg, skipDiskSave = false) {
         const unwrapped = unwrapMessageContainer(waMsg.message);
         const extracted = extractMediaFromUnwrapped(unwrapped);
         if (extracted && (extracted.mediaData?.url || extracted.mediaData?.directPath)) {
+            const existing = mediaStore.get(id);
+            if (existing?.mediaData?.audioMessage && !extracted.mediaData.audioMessage) {
+                extracted.mediaData.audioMessage = existing.mediaData.audioMessage;
+            }
             mediaStore.set(id, {
                 type: extracted.type,
                 mediaData: extracted.mediaData,
@@ -208,8 +265,7 @@ async function safeDownloadMedia(sock, targetInfo) {
     if (!clonedMedia.url && clonedMedia.directPath) {
         clonedMedia.url = `https://mmg.whatsapp.net${clonedMedia.directPath}`;
     }
-
-    const msgForDownload = {
+const msgForDownload = {
         key: targetInfo.key,
         message: { [targetInfo.type]: clonedMedia }
     };
@@ -1078,8 +1134,22 @@ function convertWebpToPng(inputPath, outputPath) {
 }
 
 // === KONVERSI STIKER ANIMASI / SOUND STICKER KE VIDEO MP4 ===
-function convertAnimatedWebpToMp4(webpPath, outputMp4Path, audioPath = null) {
+function execFileAsync(cmd, args) {
     return new Promise((resolve, reject) => {
+        execFile(cmd, args, (err, stdout, stderr) => {
+            if (err) {
+                err.stdout = stdout;
+                err.stderr = stderr;
+                reject(err);
+            } else {
+                resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+            }
+        });
+    });
+}
+
+function convertAnimatedWebpToMp4(webpPath, outputMp4Path, audioPath = null) {
+    return new Promise(async (resolve, reject) => {
         const framesDir = path.join(__dirname, `tovid_frames_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
         fs.mkdirSync(framesDir, { recursive: true });
 
@@ -1091,46 +1161,53 @@ function convertAnimatedWebpToMp4(webpPath, outputMp4Path, audioPath = null) {
             } catch {}
         };
 
-        execFile('anim_dump', ['-folder', framesDir, '-prefix', 'frame_', webpPath], async (err) => {
-            if (err) {
-                cleanupFrames();
-                if (err.code === 'ENOENT') {
-                    reject(new Error('Paket libwebp belum terpasang di Termux. Jalankan: pkg install libwebp -y lalu coba .tovid lagi.'));
-                } else {
-                    reject(new Error(`Gagal mengekstrak frame stiker: ${err.message}`));
-                }
-                return;
-            }
+        try {
+            let canvasW = 512;
+            let canvasH = 512;
+            let frameMetas = [];
 
             try {
-                const frameFiles = fs
-                    .readdirSync(framesDir)
-                    .filter((f) => f.startsWith('frame_') && f.endsWith('.png'))
-                    .sort();
-
-                if (frameFiles.length === 0) {
-                    cleanupFrames();
-                    reject(new Error('Tidak ada frame gambar yang ditemukan di dalam stiker.'));
-                    return;
+                const { stdout: infoOut } = await execFileAsync('webpmux', ['-info', webpPath]);
+                const canvasMatch = infoOut.match(/Canvas size:\s*(\d+)\s*x\s*(\d+)/i);
+                if (canvasMatch) {
+                    canvasW = Number(canvasMatch[1]) || 512;
+                    canvasH = Number(canvasMatch[2]) || 512;
                 }
 
-                let fps = 10;
-                if (audioPath && fs.existsSync(audioPath)) {
-                    const audInfo = await getMediaInfo(audioPath);
-                    if (audInfo.rawDuration > 0 && frameFiles.length > 1) {
-                        fps = Math.min(30, Math.max(2, Math.round(frameFiles.length / audInfo.rawDuration)));
+                for (const line of infoOut.split(/\r?\n/)) {
+                    const m = line.match(/^\s*(\d+):\s+(\d+)\s+(\d+)\s+\w+\s+(\d+)\s+(\d+)\s+(\d+)\s+(\w+)\s+(\w+)/);
+                    if (m) {
+                        frameMetas.push({
+                            index: Number(m[1]),
+                            w: Number(m[2]),
+                            h: Number(m[3]),
+                            x: Number(m[4]),
+                            y: Number(m[5]),
+                            durationMs: Math.max(20, Number(m[6]) || 83),
+                            dispose: m[7].toLowerCase(),
+                            blend: m[8].toLowerCase()
+                        });
                     }
                 }
+            } catch (infoErr) {
+                if (infoErr.code === 'ENOENT') {
+                    throw new Error('Perintah webpmux tidak ditemukan. Jalankan: pkg install libwebp -y');
+                }
+            }
 
-                const pattern = path.join(framesDir, 'frame_%04d.png');
+            if (frameMetas.length <= 1) {
+                const singlePng = path.join(framesDir, 'single.png');
+                await execFileAsync('dwebp', [webpPath, '-o', singlePng]);
+
                 const cmd = ffmpeg()
-                    .input(pattern)
-                    .inputOptions(['-framerate', String(fps)]);
+                    .input(singlePng)
+                    .inputOptions(['-loop', '1', '-framerate', '10']);
 
                 const outOpts = [
                     '-vf', 'pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
                     '-c:v', 'libx264',
                     '-pix_fmt', 'yuv420p',
+                    ...(audioPath && fs.existsSync(audioPath) ? [] : ['-t', '3']),
                     '-preset', 'veryfast',
                     '-crf', '23',
                     '-movflags', '+faststart'
@@ -1151,11 +1228,95 @@ function convertAnimatedWebpToMp4(webpPath, outputMp4Path, audioPath = null) {
                         cleanupFrames();
                         reject(ffErr);
                     });
-            } catch (procErr) {
-                cleanupFrames();
-                reject(procErr);
+                return;
             }
-        });
+
+            const baseBlankPng = path.join(framesDir, 'base_blank.png');
+            await execFileAsync('ffmpeg', [
+                '-y', '-f', 'lavfi',
+                '-i', `color=c=black@0.0:s=${canvasW}x${canvasH}:d=1`,
+                '-frames:v', '1',
+                baseBlankPng
+            ]);
+
+            let prevCanvas = baseBlankPng;
+            let prevDispose = 'background';
+
+            for (let i = 0; i < frameMetas.length; i++) {
+                const fm = frameMetas[i];
+                const numStr = String(i + 1).padStart(4, '0');
+                const rawWebpFrame = path.join(framesDir, `raw_${numStr}.webp`);
+                const rawPngFrame = path.join(framesDir, `raw_${numStr}.png`);
+                const finalFramePng = path.join(framesDir, `frame_${numStr}.png`);
+
+                await execFileAsync('webpmux', ['-get', 'frame', String(fm.index), webpPath, '-o', rawWebpFrame]);
+                await execFileAsync('dwebp', [rawWebpFrame, '-o', rawPngFrame]);
+
+                const isFullCanvas = fm.x === 0 && fm.y === 0 && fm.w === canvasW && fm.h === canvasH;
+                const currentBase = i === 0 || prevDispose === 'background' ? baseBlankPng : prevCanvas;
+
+                if (isFullCanvas && fm.blend === 'no') {
+                    fs.copyFileSync(rawPngFrame, finalFramePng);
+                } else {
+                    await execFileAsync('ffmpeg', [
+                        '-y',
+                        '-i', currentBase,
+                        '-i', rawPngFrame,
+                        '-filter_complex', `overlay=${fm.x}:${fm.y}`,
+                        '-frames:v', '1',
+                        finalFramePng
+                    ]);
+                }
+
+                prevCanvas = finalFramePng;
+                prevDispose = fm.dispose;
+            }
+
+            const totalDurationMs = frameMetas.reduce((acc, f) => acc + f.durationMs, 0);
+            let fps = totalDurationMs > 0
+                ? Math.min(30, Math.max(2, Math.round((frameMetas.length * 1000) / totalDurationMs)))
+                : 10;
+
+            if (audioPath && fs.existsSync(audioPath)) {
+                const audInfo = await getMediaInfo(audioPath);
+                if (audInfo.rawDuration > 0 && frameMetas.length > 1) {
+                    fps = Math.min(30, Math.max(2, Math.round(frameMetas.length / audInfo.rawDuration)));
+                }
+            }
+
+            const pattern = path.join(framesDir, 'frame_%04d.png');
+            const cmd = ffmpeg()
+                .input(pattern)
+                .inputOptions(['-framerate', String(fps)]);
+
+            const outOpts = [
+                '-vf', 'pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+                '-c:v', 'libx264',
+                '-pix_fmt', 'yuv420p',
+                '-preset', 'veryfast',
+                '-crf', '23',
+                '-movflags', '+faststart'
+            ];
+
+            if (audioPath && fs.existsSync(audioPath)) {
+                cmd.input(audioPath);
+                outOpts.push('-c:a', 'aac', '-b:a', '128k', '-shortest');
+            }
+
+            cmd.outputOptions(outOpts)
+                .save(outputMp4Path)
+                .on('end', () => {
+                    cleanupFrames();
+                    resolve(outputMp4Path);
+                })
+                .on('error', (ffErr) => {
+                    cleanupFrames();
+                    reject(ffErr);
+                });
+        } catch (procErr) {
+            cleanupFrames();
+            reject(procErr);
+        }
     });
 }
 
@@ -3361,7 +3522,10 @@ async function startBot() {
                 fs.writeFileSync(tempWebp, webpBuf);
 
                 let hasExtractedAudio = false;
-                const embeddedAudio = activeMedia.mediaData?.audioMessage;
+                const embeddedAudio =
+                    activeMedia.mediaData?.audioMessage ||
+                    quotedExtracted?.mediaData?.audioMessage;
+                console.log('[TOVID DEBUG] Audio tertanam terdeteksi:', Boolean(embeddedAudio));
                 if (embeddedAudio && (embeddedAudio.url || embeddedAudio.directPath)) {
                     try {
                         const audBuf = await safeDownloadMedia(sock, {
@@ -3371,7 +3535,10 @@ async function startBot() {
                         });
                         fs.writeFileSync(tempAud, audBuf);
                         hasExtractedAudio = true;
-                    } catch {}
+                        console.log('[TOVID DEBUG] Audio berhasil diunduh:', audBuf.length, 'bytes');
+                    } catch (audErr) {
+                        console.error('[TOVID AUDIO ERROR]:', audErr.message);
+                    }
                 }
 
                 await convertAnimatedWebpToMp4(tempWebp, tempMp4, hasExtractedAudio ? tempAud : null);
