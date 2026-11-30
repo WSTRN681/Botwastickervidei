@@ -1,3 +1,11 @@
+process.on('unhandledRejection', (err) => {
+    if (String(err?.message || err).includes('Connection Closed')) {
+        console.log('[WARN] Koneksi terputus sesaat saat mengirim, menunggu reconnect...');
+        return;
+    }
+    console.error('[UNHANDLED REJECTION]:', err);
+});
+
 // language: JavaScript (ES Module), file: index.js, runtime: Node.js + FFmpeg + yt-dlp + libwebp
 import makeWASocket, {
     useMultiFileAuthState,
@@ -110,6 +118,540 @@ try {
     }
 } catch (e) {
     console.log('[WARN] Gagal patch Protobuf:', e.message);
+}
+
+// === GENERATOR STIKER BRAT (.brat & .bratvid - PUBLIC) ===
+async function attachWebpExif(webpBuffer, packname = 'brat', author = 'Bot Stiker') {
+    try {
+        if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length < 16) return webpBuffer;
+        if (webpBuffer.toString('ascii', 0, 4) !== 'RIFF' || webpBuffer.toString('ascii', 8, 12) !== 'WEBP') {
+            return webpBuffer;
+        }
+
+        // Gunakan node-webpmux jika tersedia di node_modules
+        try {
+            const webpmuxMod = await import('node-webpmux');
+            const WebP = webpmuxMod.default || webpmuxMod;
+            if (WebP?.Image) {
+                const img = new WebP.Image();
+                await img.load(webpBuffer);
+                const jsonPayload = JSON.stringify({
+                    'sticker-pack-id': 'com.botstiker.brat.' + Date.now(),
+                    'sticker-pack-name': packname,
+                    'sticker-pack-publisher': author,
+                    emojis: ['🟩']
+                });
+                const exifAttr = Buffer.from([
+                    0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,
+                    0x01, 0x00, 0x41, 0x57, 0x07, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x16, 0x00, 0x00, 0x00
+                ]);
+                const jsonBuf = Buffer.from(jsonPayload, 'utf8');
+                exifAttr.writeUInt32LE(jsonBuf.length, 14);
+                img.exif = Buffer.concat([exifAttr, jsonBuf]);
+                return await img.save(null);
+            }
+        } catch {}
+
+        // Fallback manual dengan header VP8X agar valid di WhatsApp Android
+        const firstChunk = webpBuffer.toString('ascii', 12, 16);
+        if (firstChunk !== 'VP8 ' && firstChunk !== 'VP8L') {
+            return webpBuffer;
+        }
+
+        const jsonPayload = JSON.stringify({
+            'sticker-pack-id': 'com.botstiker.brat.' + Date.now(),
+            'sticker-pack-name': packname,
+            'sticker-pack-publisher': author,
+            emojis: ['🟩']
+        });
+        const exifHeader = Buffer.from([
+            0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x41, 0x57, 0x07, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x16, 0x00, 0x00, 0x00
+        ]);
+        const jsonBuf = Buffer.from(jsonPayload, 'utf8');
+        exifHeader.writeUInt32LE(jsonBuf.length, 14);
+        const exifData = Buffer.concat([exifHeader, jsonBuf]);
+        const exifPad = exifData.length % 2 === 1 ? Buffer.from([0x00]) : Buffer.alloc(0);
+        const exifChunkHeader = Buffer.alloc(8);
+        exifChunkHeader.write('EXIF', 0, 4, 'ascii');
+        exifChunkHeader.writeUInt32LE(exifData.length, 4);
+
+        // Buat chunk VP8X (512x512, flag EXIF = 0x08)
+        const vp8x = Buffer.alloc(18);
+        vp8x.write('VP8X', 0, 4, 'ascii');
+        vp8x.writeUInt32LE(10, 4);
+        vp8x[8] = 0x08;
+        // width - 1 = 511 (0x01FF)
+        vp8x[12] = 0xff;
+        vp8x[13] = 0x01;
+        vp8x[14] = 0x00;
+        // height - 1 = 511 (0x01FF)
+        vp8x[15] = 0xff;
+        vp8x[16] = 0x01;
+        vp8x[17] = 0x00;
+
+        const originalBody = webpBuffer.subarray(12);
+        const riffHeader = Buffer.alloc(12);
+        riffHeader.write('RIFF', 0, 4, 'ascii');
+        riffHeader.write('WEBP', 8, 4, 'ascii');
+
+        const full = Buffer.concat([riffHeader, vp8x, originalBody, exifChunkHeader, exifData, exifPad]);
+        full.writeUInt32LE(full.length - 8, 4);
+        return full;
+    } catch {
+        return webpBuffer;
+    }
+}
+
+function escapeXmlBrat(str) {
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+}
+
+function layoutBratText(rawText) {
+    const clean = String(rawText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const words = clean.split(' ').filter(Boolean);
+    const charCount = clean.length;
+
+    let fontSize = 86;
+    let maxCharsPerLine = 11;
+    if (charCount > 85) {
+        fontSize = 44;
+        maxCharsPerLine = 21;
+    } else if (charCount > 55) {
+        fontSize = 54;
+        maxCharsPerLine = 17;
+    } else if (charCount > 32) {
+        fontSize = 64;
+        maxCharsPerLine = 14;
+    } else if (charCount > 16) {
+        fontSize = 74;
+        maxCharsPerLine = 12;
+    }
+
+    const lines = [];
+    let current = '';
+    for (const w of words) {
+        if (w.length > maxCharsPerLine) {
+            if (current) {
+                lines.push(current);
+                current = '';
+            }
+            for (let i = 0; i < w.length; i += maxCharsPerLine) {
+                lines.push(w.slice(i, i + maxCharsPerLine));
+            }
+            continue;
+        }
+        const candidate = current ? `${current} ${w}` : w;
+        if (candidate.length <= maxCharsPerLine) {
+            current = candidate;
+        } else {
+            if (current) lines.push(current);
+            current = w;
+        }
+    }
+    if (current) lines.push(current);
+
+    const lineHeight = Math.round(fontSize * 1.15);
+    while (lines.length * lineHeight > 440 && fontSize > 30) {
+        fontSize -= 4;
+    }
+
+    return { lines: lines.slice(0, 10), fontSize, lineHeight: Math.round(fontSize * 1.15) };
+}
+
+async function renderBratPng(text, outPngPath) {
+    const { execSync } = await import('child_process');
+    const { lines, fontSize, lineHeight } = layoutBratText(text);
+    const totalHeight = lines.length * lineHeight;
+    const startY = Math.max(42 + fontSize, Math.round((512 - totalHeight) / 2 + fontSize * 0.82));
+
+    const systemFonts = [
+        '/system/fonts/Roboto-Regular.ttf',
+        '/system/fonts/NotoSans-Regular.ttf',
+        '/system/fonts/DroidSans.ttf'
+    ];
+    const foundFont = systemFonts.find((f) => fs.existsSync(f));
+    const fontFaceCss = foundFont
+        ? `<style>@font-face { font-family: 'BratAndroid'; src: url('file://${foundFont}'); }</style>`
+        : '';
+    const fontFamilyAttr = foundFont ? 'BratAndroid, sans-serif' : 'sans-serif';
+
+    const tspans = lines
+        .map((line, idx) => {
+            const y = startY + idx * lineHeight;
+            return `<text x="38" y="${y}" font-family="${fontFamilyAttr}" font-size="${fontSize}" font-weight="500" letter-spacing="-1.5" fill="#000000">${escapeXmlBrat(line)}</text>`;
+        })
+        .join('');
+
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    ${fontFaceCss}
+    <filter id="bratBlur" x="-10%" y="-10%" width="120%" height="120%">
+      <feGaussianBlur stdDeviation="1.4" />
+    </filter>
+  </defs>
+  <rect width="512" height="512" fill="#FFFFFF" />
+  <g filter="url(#bratBlur)">${tspans}</g>
+</svg>`;
+
+    try {
+        const sharpMod = await import('sharp');
+        const sharpFn = sharpMod.default || sharpMod;
+        await sharpFn(Buffer.from(svg)).png().toFile(outPngPath);
+        return;
+    } catch {}
+
+    // Fallback ke FFmpeg drawtext dengan font sistem Android Termux
+    const tmpTxt = `${outPngPath}.txt`;
+    fs.writeFileSync(tmpTxt, lines.join('\n'), 'utf8');
+    try {
+        const fontOpt = foundFont ? `fontfile='${foundFont}':` : '';
+        const vf = `drawtext=${fontOpt}textfile='${tmpTxt}':fontcolor=black:fontsize=${fontSize}:x=38:y=(h-text_h)/2,gblur=sigma=1.3`;
+        execSync(`ffmpeg -y -f lavfi -i color=c=white:s=512x512:d=0.1 -vf "${vf}" -frames:v 1 "${outPngPath}"`, {
+            stdio: 'ignore'
+        });
+    } finally {
+        if (fs.existsSync(tmpTxt)) fs.unlinkSync(tmpTxt);
+    }
+}
+
+async function buildBratStaticSticker(text) {
+    const { execSync } = await import('child_process');
+    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const tmpPng = path.join(__dirname, `brat_${stamp}.png`);
+    const tmpWebp = path.join(__dirname, `brat_${stamp}.webp`);
+    try {
+        await renderBratPng(text, tmpPng);
+        try {
+            const sharpMod = await import('sharp');
+            const sharpFn = sharpMod.default || sharpMod;
+            const rawWebp = await sharpFn(tmpPng).resize(512, 512).webp({ quality: 85 }).toBuffer();
+            return await attachWebpExif(rawWebp, 'brat', 'Bot Stiker');
+        } catch {}
+
+        execSync(`ffmpeg -y -i "${tmpPng}" -vf "scale=512:512" -c:v libwebp -q:v 85 "${tmpWebp}"`, {
+            stdio: 'ignore'
+        });
+        const rawWebp = fs.readFileSync(tmpWebp);
+        return await attachWebpExif(rawWebp, 'brat', 'Bot Stiker');
+    } finally {
+        if (fs.existsSync(tmpPng)) fs.unlinkSync(tmpPng);
+        if (fs.existsSync(tmpWebp)) fs.unlinkSync(tmpWebp);
+    }
+}
+
+async function buildBratAnimatedSticker(text) {
+    const { execSync } = await import('child_process');
+    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const words = String(text || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+    const framesDir = path.join(__dirname, `bratvid_${stamp}`);
+    const tmpMp4 = path.join(__dirname, `bratvid_${stamp}.mp4`);
+    const outWebp = path.join(__dirname, `bratvid_${stamp}.webp`);
+    fs.mkdirSync(framesDir, { recursive: true });
+
+    try {
+        const steps = [];
+        for (let i = 1; i <= words.length; i++) {
+            steps.push(words.slice(0, i).join(' '));
+        }
+        steps.push(words.join(' '));
+        steps.push(words.join(' '));
+
+        for (let idx = 0; idx < steps.length; idx++) {
+            const framePath = path.join(framesDir, `frame_${String(idx).padStart(3, '0')}.png`);
+            await renderBratPng(steps[idx], framePath);
+        }
+
+        const fps = words.length <= 4 ? 2 : 3;
+        // Rangkai frame ke MP4 dulu lalu konversi ke animated WebP (libwebp_anim) agar stabil di FFmpeg Termux
+        execSync(
+            `ffmpeg -y -framerate ${fps} -i "${framesDir}/frame_%03d.png" -c:v libx264 -pix_fmt yuv420p -r 10 "${tmpMp4}"`,
+            { stdio: 'ignore' }
+        );
+        try {
+            execSync(
+                `ffmpeg -y -i "${tmpMp4}" -vf "scale=512:512,fps=10" -c:v libwebp_anim -lossless 0 -q:v 70 -loop 0 -an "${outWebp}"`,
+                { stdio: 'ignore' }
+            );
+        } catch {
+            execSync(
+                `ffmpeg -y -i "${tmpMp4}" -vf "scale=512:512,fps=10" -vcodec libwebp -lossless 0 -q:v 70 -loop 0 -preset default -an "${outWebp}"`,
+                { stdio: 'ignore' }
+            );
+        }
+
+        const rawWebp = fs.readFileSync(outWebp);
+        return await attachWebpExif(rawWebp, 'bratvid', 'Bot Stiker');
+    } finally {
+        if (fs.existsSync(framesDir)) fs.rmSync(framesDir, { recursive: true, force: true });
+        if (fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4);
+        if (fs.existsSync(outWebp)) fs.unlinkSync(outWebp);
+    }
+}
+
+// === ANTI-DELETE SYSTEM (KHUSUS OWNER) ===
+const ANTIDELETE_CFG_FILE = path.join(__dirname, 'antidelete_config.json');
+const MAX_ANTIDELETE_CACHE = 1000;
+const antiDeleteStore = new Map();
+const handledRevokeIds = new Set();
+
+function loadAntiDeleteConfig() {
+    try {
+        if (fs.existsSync(ANTIDELETE_CFG_FILE)) {
+            const parsed = JSON.parse(fs.readFileSync(ANTIDELETE_CFG_FILE, 'utf8'));
+            return { enabled: parsed?.enabled !== false };
+        }
+    } catch {}
+    return { enabled: true };
+}
+
+let antiDeleteConfig = loadAntiDeleteConfig();
+
+function saveAntiDeleteConfig() {
+    try {
+        fs.writeFileSync(ANTIDELETE_CFG_FILE, JSON.stringify(antiDeleteConfig, null, 2), 'utf8');
+    } catch {}
+}
+
+function getAntiDeleteTimestampMs(waMsg) {
+    const rawTs = waMsg?.messageTimestamp;
+    if (!rawTs) return Date.now();
+    const num = typeof rawTs === 'object' && rawTs.low !== undefined ? Number(rawTs.low) : Number(rawTs);
+    if (!Number.isFinite(num) || num <= 0) return Date.now();
+    return num < 1e12 ? num * 1000 : num;
+}
+
+function extractTextFromUnwrapped(unwrapped) {
+    if (!unwrapped || typeof unwrapped !== 'object') return '';
+    return (
+        unwrapped.conversation ||
+        unwrapped.extendedTextMessage?.text ||
+        unwrapped.imageMessage?.caption ||
+        unwrapped.videoMessage?.caption ||
+        unwrapped.documentMessage?.caption ||
+        unwrapped.buttonsResponseMessage?.selectedDisplayText ||
+        unwrapped.listResponseMessage?.title ||
+        unwrapped.templateButtonReplyMessage?.selectedDisplayText ||
+        ''
+    ).trim();
+}
+
+function isIgnoredAntiDeleteJid(jid) {
+    if (!jid) return true;
+    const s = String(jid);
+    return (
+        s === 'status@broadcast' ||
+        s.endsWith('@broadcast') ||
+        s.endsWith('@newsletter')
+    );
+}
+
+function recordMessageForAntiDelete(waMsg) {
+    try {
+        if (!antiDeleteConfig.enabled) return;
+        const key = waMsg?.key;
+        const id = key?.id;
+        const remoteJid = key?.remoteJid || '';
+        if (!id || !waMsg?.message) return;
+        if (key.fromMe) return;
+        if (isIgnoredAntiDeleteJid(remoteJid)) return;
+
+        const unwrapped = unwrapMessageContainer(waMsg.message);
+        if (!unwrapped || unwrapped.protocolMessage) return;
+
+        const text = extractTextFromUnwrapped(unwrapped);
+        const extractedMedia = extractMediaFromUnwrapped(unwrapped);
+        if (!text && !extractedMedia) return;
+
+        if (antiDeleteStore.size >= MAX_ANTIDELETE_CACHE) {
+            const oldestKey = antiDeleteStore.keys().next().value;
+            if (oldestKey) antiDeleteStore.delete(oldestKey);
+        }
+
+        antiDeleteStore.set(id, {
+            id,
+            remoteJid,
+            pushName: waMsg?.pushName || '',
+            senderCandidates: [
+                key?.participantPn,
+                key?.senderPn,
+                key?.participant,
+                remoteJid.endsWith('@g.us') ? '' : remoteJid
+            ].filter(Boolean),
+            sentAt: getAntiDeleteTimestampMs(waMsg),
+            text,
+            media: extractedMedia
+                ? {
+                      type: extractedMedia.type,
+                      mediaData: extractedMedia.mediaData,
+                      key
+                  }
+                : null
+        });
+    } catch {}
+}
+
+async function checkAndHandleAntiDelete(sock, waMsg) {
+    try {
+        if (!antiDeleteConfig.enabled) return;
+        const unwrapped = unwrapMessageContainer(waMsg?.message);
+        const protoMsg = unwrapped?.protocolMessage;
+        if (!protoMsg) return;
+
+        const isRevoke =
+            protoMsg.type === 0 ||
+            protoMsg.type === proto?.Message?.ProtocolMessage?.Type?.REVOKE;
+        if (!isRevoke || !protoMsg.key?.id) return;
+
+        const revokedKey = protoMsg.key;
+        const revokedId = revokedKey.id;
+        const remoteJid = revokedKey.remoteJid || waMsg?.key?.remoteJid || '';
+
+        if (isIgnoredAntiDeleteJid(remoteJid)) return;
+        if (revokedKey.fromMe || waMsg?.key?.fromMe) return;
+
+        if (handledRevokeIds.has(revokedId)) return;
+        handledRevokeIds.add(revokedId);
+        if (handledRevokeIds.size > 2000) {
+            const first = handledRevokeIds.values().next().value;
+            if (first) handledRevokeIds.delete(first);
+        }
+
+        const cached = antiDeleteStore.get(revokedId);
+        if (cached) antiDeleteStore.delete(revokedId);
+
+        const allCandidates = [
+            ...(cached?.senderCandidates || []),
+            revokedKey?.participantPn,
+            revokedKey?.senderPn,
+            revokedKey?.participant,
+            waMsg?.key?.participantPn,
+            waMsg?.key?.participant,
+            remoteJid.endsWith('@g.us') ? '' : remoteJid
+        ].filter(Boolean);
+
+        const isOwnerAction = allCandidates.some((c) => {
+            const d = extractDigits(c);
+            return d && (d === botDigits || d === botLidDigits);
+        });
+        if (isOwnerAction) return;
+
+        let phoneDigits = '';
+        for (const cand of allCandidates) {
+            if (String(cand).endsWith('@lid')) continue;
+            const d = extractDigits(cand);
+            if (d && d !== botLidDigits) {
+                phoneDigits = d;
+                break;
+            }
+        }
+
+        const senderName = cached?.pushName || waMsg?.pushName || '';
+        const senderLabel =
+            senderName && phoneDigits
+                ? `${senderName} (+${phoneDigits})`
+                : phoneDigits
+                    ? `+${phoneDigits}`
+                    : senderName || 'Pengguna WhatsApp (Privasi LID)';
+
+        const isGroupChat = remoteJid.endsWith('@g.us');
+        let chatOriginLabel = 'Chat Pribadi';
+        if (isGroupChat) {
+            try {
+                const gMeta = await sock.groupMetadata(remoteJid);
+                chatOriginLabel = gMeta?.subject ? `Grup: ${gMeta.subject}` : 'Grup';
+            } catch {
+                chatOriginLabel = 'Grup';
+            }
+        }
+
+        const targetSelfJid = botDigits ? `${botDigits}@s.whatsapp.net` : '';
+        if (!targetSelfJid) return;
+
+        const deletedTimeLabel = formatWib(getAntiDeleteTimestampMs(waMsg));
+
+        if (!cached) {
+            const notice = await sock.sendMessage(targetSelfJid, {
+                text:
+                    `🗑️ *ANTI-DELETE TERDETEKSI*\n` +
+                    `• Pengirim: *${senderLabel}*\n` +
+                    `• Asal: *${chatOriginLabel}*\n` +
+                    `• Dihapus: ${deletedTimeLabel}\n` +
+                    `• Isi: _Pesan dikirim sebelum bot aktif sehingga isinya tidak terekam._`
+            });
+            trackBotSentId(notice?.key?.id);
+            return;
+        }
+
+        const sentTimeLabel = formatWib(cached.sentAt);
+        let reportHeader =
+            `🗑️ *ANTI-DELETE (Pesan Dihapus)*\n` +
+            `• Pengirim: *${senderLabel}*\n` +
+            `• Asal: *${chatOriginLabel}*\n` +
+            `• Dikirim: ${sentTimeLabel}\n` +
+            `• Dihapus: ${deletedTimeLabel}`;
+
+        if (cached.text) {
+            reportHeader += `\n• Isi Pesan:\n${cached.text}`;
+        }
+
+        if (cached.media && ['imageMessage', 'videoMessage', 'audioMessage', 'stickerMessage', 'documentMessage'].includes(cached.media.type)) {
+            try {
+                const mediaBuf = await safeDownloadMedia(sock, cached.media);
+                const mType = cached.media.type;
+                let sentMedia;
+
+                if (mType === 'imageMessage') {
+                    sentMedia = await sock.sendMessage(targetSelfJid, {
+                        image: mediaBuf,
+                        caption: reportHeader
+                    });
+                } else if (mType === 'videoMessage') {
+                    sentMedia = await sock.sendMessage(targetSelfJid, {
+                        video: mediaBuf,
+                        caption: reportHeader
+                    });
+                } else if (mType === 'audioMessage') {
+                    sentMedia = await sock.sendMessage(targetSelfJid, {
+                        audio: mediaBuf,
+                        mimetype: cached.media.mediaData?.mimetype || 'audio/mp4',
+                        ptt: Boolean(cached.media.mediaData?.ptt),
+                        seconds: cached.media.mediaData?.seconds || undefined
+                    });
+                    const infoMsg = await sock.sendMessage(targetSelfJid, { text: reportHeader }, { quoted: sentMedia });
+                    trackBotSentId(infoMsg?.key?.id);
+                } else if (mType === 'stickerMessage') {
+                    sentMedia = await sock.sendMessage(targetSelfJid, { sticker: mediaBuf });
+                    const infoMsg = await sock.sendMessage(targetSelfJid, { text: reportHeader }, { quoted: sentMedia });
+                    trackBotSentId(infoMsg?.key?.id);
+                } else if (mType === 'documentMessage') {
+                    sentMedia = await sock.sendMessage(targetSelfJid, {
+                        document: mediaBuf,
+                        mimetype: cached.media.mediaData?.mimetype || 'application/octet-stream',
+                        fileName: cached.media.mediaData?.fileName || 'dokumen_dihapus',
+                        caption: reportHeader
+                    });
+                }
+
+                trackBotSentId(sentMedia?.key?.id);
+                return;
+            } catch (dlErr) {
+                reportHeader += `\n• Media: _Gagal mengunduh media terhapus (${dlErr.message})_`;
+            }
+        }
+
+        const sentTextReport = await sock.sendMessage(targetSelfJid, { text: reportHeader });
+        trackBotSentId(sentTextReport?.key?.id);
+    } catch (err) {
+        console.error('[ANTIDELETE ERROR]:', err.message);
+    }
 }
 
 // === MANAJEMEN MODE BOT (.admin / .public) ===
@@ -844,7 +1386,8 @@ function addStickerExif(webpBuffer, packName = 'Sound Stickers', author = 'BotWA
         updatedWebp[20] = updatedWebp[20] | 0x08;
     }
 
-    const combined = Buffer.concat([updatedWebp, exifChunkHeader, exifPayload, exifPad]);
+    const preExifPad = updatedWebp.length % 2 === 1 ? Buffer.from([0x00]) : Buffer.alloc(0);
+    const combined = Buffer.concat([updatedWebp, preExifPad, exifChunkHeader, exifPayload, exifPad]);
     combined.writeUInt32LE(combined.length - 8, 4);
     return combined;
 }
@@ -925,7 +1468,7 @@ function runFfmpegWebp(
                   '-quality', String(quality),
                   '-compression_level', '4',
                   '-an',
-                  '-fps_mode', 'passthrough'
+                  '-fps_mode', 'vfr'
               ]
             : [
                   '-vf', vf,
@@ -955,12 +1498,22 @@ async function renderWebp(
         return runFfmpegWebp(inputPath, outputPath, false, 1, 512, 1, 85, cropMode, autoCrop, 0, 1.0);
     }
 
-    const presets = [
-        { size: 512, fps: maxSeconds > 10 ? 10 : 12, quality: 75 },
-        { size: 384, fps: 9, quality: 60 },
-        { size: 320, fps: 8, quality: 50 },
-        { size: 256, fps: 7, quality: 45 }
-    ];
+    const presets = maxSeconds > 18
+        ? [
+              { size: 320, fps: 8, quality: 58 },
+              { size: 256, fps: 7, quality: 46 },
+              { size: 240, fps: 6, quality: 40 },
+              { size: 224, fps: 6, quality: 36 },
+              { size: 192, fps: 5, quality: 28 },
+              { size: 160, fps: 5, quality: 22 }
+          ]
+        : [
+              { size: 512, fps: maxSeconds > 10 ? 10 : 12, quality: 75 },
+              { size: 384, fps: 9, quality: 60 },
+              { size: 320, fps: 8, quality: 50 },
+              { size: 256, fps: 7, quality: 42 },
+              { size: 208, fps: 6, quality: 32 }
+          ];
 
     for (const preset of presets) {
         await runFfmpegWebp(
@@ -978,7 +1531,7 @@ async function renderWebp(
         );
         const sizeKB = fs.statSync(outputPath).size / 1024;
         console.log(`[CHECK] Mode:${cropMode} | ${preset.size}px @${preset.fps}fps Q${preset.quality} -> ${Math.round(sizeKB)} KB`);
-        if (sizeKB <= 900) {
+        if (sizeKB <= 965) {
             return outputPath;
         }
     }
@@ -1061,8 +1614,11 @@ function renderVideoProcessed(
             vfParts.push(`setpts=${(1 / speedRatio).toFixed(4)}*PTS`);
         }
         if (targetResP) {
-            const clampedP = Math.min(720, Math.max(144, targetResP));
-            vfParts.push(`scale='if(gt(iw,ih),-2,min(iw,${clampedP}))':'if(gt(iw,ih),min(ih,${clampedP}),-2)'`);
+            const clampedP = Math.min(1080, Math.max(144, targetResP));
+            vfParts.push(`scale='if(gt(iw,ih),-2,${clampedP})':'if(gt(iw,ih),${clampedP},-2)':flags=lanczos`);
+            if (clampedP >= 720) {
+                vfParts.push('unsharp=5:5:0.65:3:3:0.3');
+            }
         }
 
         if (vfParts.length > 0) {
@@ -2270,18 +2826,20 @@ async function startBot() {
                 `• *.vol <angka>* → Ubah volume video atau audio/VN\n` +
                 `  _(Contoh: .vol 2, .vol 15db, .vol max, .vol 0.5)_\n` +
                 `• *.speed <angka>* → Ubah kecepatan video atau VN/audio _(contoh: .speed 1.5, .speed 2, .speed 0.5)_\n` +
-                `• *.res <resolusi>* → Ubah resolusi video di chat _(contoh: .res 720p, .res 480p, .res 360p)_\n` +
+                `• *.res <resolusi>* → Ubah/tingkatkan resolusi foto & video _(contoh: .res hd, .res 2x, .res 4k, .res 1080p, .res 720p)_\n` +
                 `• *.reverse* → Putar balik (rewind) video atau VN/audio beserta suaranya\n` +
                 `• *.cut <mulai> <durasi>* → Potong bagian video/audio _(contoh: .cut 10 6 atau .cut 1:15 8)_\n` +
                 `• *.tomp3* → Ambil audio dari video\n` +
-                `• *.tovid* → Ubah stiker bergerak (termasuk Sound Sticker) jadi video MP4\n` +
+                `• *.tovid* → Ubah stiker bergerak jadi video\n• *.brat* <teks> → Buat stiker teks brat\n• *.bratvid* <teks> → Buat stiker animasi teks brat\n` +
                 `• *.toimg* → Ubah stiker diam jadi gambar PNG`;
 
             if (isOwner && isSelfChat) {
                 menuText +=
                     `\n\n━━━━━━━━━━━━━━━━━━\n` +
                     `👑 *MENU KHUSUS OWNER* _(hanya tampil di Self-Chat)_\n\n` +
-                    `*Kontrol Akses, Watermark & Cache:*\n` +
+                    `*Privasi, Kontrol Akses & Cache:*\n` +
+                    `• *.rvo* → Buka foto/video/VN 1x lihat diam-diam ke Self-Chat _(atau .rvo sini)_\n` +
+                    `• *.antidelete on/off* → Rekam pesan dihapus orang lain ke Self-Chat\n` +
                     `• *.admin* → Kunci bot (hanya kamu yang bisa pakai)\n` +
                     `• *.public* → Buka akses bot untuk semua orang\n` +
                     `• *.wm Pack | Author* → Ubah watermark nama pack stiker\n` +
@@ -2321,6 +2879,300 @@ async function startBot() {
                         `• Respon: *${latency} ms*\n` +
                         `• Aktif selama: *${upHours} jam ${upMins} menit*\n` +
                         `• RAM Tersisa: *${freeMemMB} MB / ${totalMemMB} MB*`
+                },
+                { quoted: msg }
+            );
+            trackBotSentId(sent?.key?.id);
+            return;
+        }
+
+
+        // === READ VIEW ONCE (.rvo - KHUSUS OWNER, ZERO-TRACE STEALTH) ===
+        if (baseCmd === '.rvo' || baseCmd === '.readviewonce' || baseCmd === '.bukavo') {
+            if (!isOwner) return;
+
+            const rvoArgs = parts.slice(1).map((s) => s.toLowerCase());
+            const sendHere = rvoArgs.includes('sini') || rvoArgs.includes('here');
+            const targetSelfJid = botDigits ? `${botDigits}@s.whatsapp.net` : remoteJid;
+            const destinationJid = sendHere ? remoteJid : targetSelfJid;
+            const isStealthMode = !sendHere && !isSelfChat;
+
+            // Hapus pesan perintah .rvo milik owner secara diam-diam di chat asal
+            if (isStealthMode) {
+                try {
+                    await sock.sendMessage(remoteJid, { delete: msg.key });
+                } catch {}
+            } else {
+                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+            }
+
+            const rvoQuotedId = ctxInfo?.stanzaId || '';
+            const rvoCached = rvoQuotedId ? mediaStore.get(rvoQuotedId) : null;
+            const rvoQuotedExt = extractMediaFromUnwrapped(unwrappedQuoted);
+            const rvoMainExt = extractMediaFromUnwrapped(unwrappedMain);
+
+            let rvoTarget = null;
+            if (rvoCached && (rvoCached.mediaData?.url || rvoCached.mediaData?.directPath || rvoCached.mediaData?.mediaKey)) {
+                rvoTarget = {
+                    type: rvoQuotedExt?.type || rvoCached.type,
+                    mediaData: { ...(rvoQuotedExt?.mediaData || {}), ...rvoCached.mediaData },
+                    key: rvoCached.key || {
+                        remoteJid,
+                        id: rvoQuotedId,
+                        fromMe: ctxInfo?.participant ? extractDigits(ctxInfo.participant) === botDigits : msg.key.fromMe,
+                        participant: ctxInfo?.participant
+                    },
+                    meta: rvoCached.meta || null
+                };
+            } else if (rvoQuotedExt) {
+                rvoTarget = {
+                    ...rvoQuotedExt,
+                    key: {
+                        remoteJid,
+                        id: rvoQuotedId || msg.key.id,
+                        fromMe: ctxInfo?.participant ? extractDigits(ctxInfo.participant) === botDigits : msg.key.fromMe,
+                        participant: ctxInfo?.participant
+                    },
+                    meta: null
+                };
+            } else if (rvoMainExt) {
+                rvoTarget = { ...rvoMainExt, key: msg.key, meta: null };
+            }
+
+            if (!rvoTarget || !['imageMessage', 'videoMessage', 'audioMessage'].includes(rvoTarget.type)) {
+                if (!isStealthMode) {
+                    await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                }
+                const errNotice = await sock.sendMessage(
+                    destinationJid,
+                    {
+                        text:
+                            '⚠️ *Gagal membuka RVO:*\n' +
+                            'Balas pesan *foto, video, atau VN sekali lihat* dengan ketik *.rvo* (kirim ke Self-Chat) atau *.rvo sini*.'
+                    },
+                    sendHere ? { quoted: msg } : {}
+                );
+                trackBotSentId(errNotice?.key?.id);
+                return;
+            }
+
+            try {
+                const mediaBuffer = await safeDownloadMedia(sock, rvoTarget);
+
+                const candidates = [
+                    ctxInfo?.participantPn,
+                    rvoTarget.key?.participantPn,
+                    rvoTarget.key?.senderPn,
+                    rvoTarget.meta?.senderJid,
+                    ctxInfo?.participant,
+                    isGroup ? '' : remoteJid
+                ].filter(Boolean);
+
+                let phoneDigits = '';
+                for (const cand of candidates) {
+                    if (String(cand).endsWith('@lid')) continue;
+                    const d = extractDigits(cand);
+                    if (d && d !== botLidDigits) {
+                        phoneDigits = d;
+                        break;
+                    }
+                }
+
+                const isOwnerSender =
+                    Boolean(rvoTarget.key?.fromMe) ||
+                    candidates.some((c) => {
+                        const d = extractDigits(c);
+                        return d && (d === botDigits || d === botLidDigits);
+                    });
+
+                if (!phoneDigits && isOwnerSender && botDigits) {
+                    phoneDigits = botDigits;
+                }
+
+                const senderName = rvoTarget.meta?.pushName || (isOwnerSender ? (sock.user?.name || 'Owner') : '');
+                const senderLabel = senderName && phoneDigits
+                    ? `${senderName} (+${phoneDigits})`
+                    : phoneDigits
+                        ? `+${phoneDigits}`
+                        : senderName || 'Pengguna WhatsApp (Privasi LID)';
+
+                let chatOriginLabel = isSelfChat ? 'Self-Chat' : 'Chat Pribadi';
+                if (isGroup) {
+                    try {
+                        const gMeta = await sock.groupMetadata(remoteJid);
+                        chatOriginLabel = gMeta?.subject ? `Grup: ${gMeta.subject}` : 'Grup';
+                    } catch {
+                        chatOriginLabel = 'Grup';
+                    }
+                }
+
+                const origCaption = (rvoTarget.mediaData?.caption || '').trim();
+                const timeLabel = formatWib(rvoTarget.meta?.receivedAt || Date.now());
+
+                let infoText =
+                    `👁️ *RVO (View Once Terbuka)*\n` +
+                    `• Dari: *${senderLabel}*\n` +
+                    `• Asal: *${chatOriginLabel}*\n` +
+                    `• Waktu: ${timeLabel}`;
+
+                if (origCaption) {
+                    infoText += `\n• Caption: _"${origCaption}"_`;
+                }
+
+                let sentRvo;
+                if (rvoTarget.type === 'imageMessage') {
+                    sentRvo = await sock.sendMessage(
+                        destinationJid,
+                        { image: mediaBuffer, caption: infoText },
+                        sendHere ? { quoted: msg } : {}
+                    );
+                } else if (rvoTarget.type === 'videoMessage') {
+                    sentRvo = await sock.sendMessage(
+                        destinationJid,
+                        { video: mediaBuffer, caption: infoText },
+                        sendHere ? { quoted: msg } : {}
+                    );
+                } else if (rvoTarget.type === 'audioMessage') {
+                    sentRvo = await sock.sendMessage(
+                        destinationJid,
+                        {
+                            audio: mediaBuffer,
+                            mimetype: rvoTarget.mediaData?.mimetype || 'audio/mp4',
+                            ptt: Boolean(rvoTarget.mediaData?.ptt),
+                            seconds: rvoTarget.mediaData?.seconds || undefined
+                        },
+                        sendHere ? { quoted: msg } : {}
+                    );
+                    const infoFollow = await sock.sendMessage(
+                        destinationJid,
+                        { text: infoText },
+                        { quoted: sentRvo }
+                    );
+                    trackBotSentId(infoFollow?.key?.id);
+                }
+
+                trackBotSentId(sentRvo?.key?.id);
+                rememberMediaMessage(sentRvo);
+
+                if (!isStealthMode) {
+                    await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+                }
+            } catch (err) {
+                console.error('Detail Error .rvo:', err);
+                if (!isStealthMode) {
+                    await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                }
+                const isOwnSelfViewOnce = isSelfChat && Boolean(rvoTarget.key?.fromMe);
+                const friendlyError = isOwnSelfViewOnce
+                    ? 'Pesan 1x lihat yang dikirim *oleh akunmu sendiri* di Self-Chat tidak menyertakan link unduhan ke perangkat tertaut.\n_Tips: Minta teman mengirim foto/video/VN 1x lihat di chat pribadi atau grup, lalu balas dengan *.rvo*._'
+                    : err.message;
+                const failMsg = await sock.sendMessage(
+                    destinationJid,
+                    { text: `❌ *Error .rvo:* ${friendlyError}` },
+                    sendHere ? { quoted: msg } : {}
+                );
+                trackBotSentId(failMsg?.key?.id);
+            }
+            return;
+        }
+
+        // === PERINTAH .brat & .bratvid (STIKER TEKS BRAT - PUBLIC) ===
+        if (baseCmd === '.brat' || baseCmd === '.bratvid') {
+            const argText = typeof parts !== 'undefined' && Array.isArray(parts)
+                ? parts.slice(1).join(' ').trim()
+                : '';
+            const quotedReplyText = typeof unwrappedQuoted !== 'undefined' && unwrappedQuoted
+                ? extractTextFromUnwrapped(unwrappedQuoted)
+                : '';
+            const bratText = argText || quotedReplyText;
+
+            if (!bratText) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: `⚠️ Ketik teks setelah *${baseCmd}* atau balas pesan teks.\nContoh: *${baseCmd} capek banget hari ini*` },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            const wordCount = bratText.split(/\s+/).filter(Boolean).length;
+            if (bratText.length > 120 || wordCount > 20) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⚠️ Teks terlalu panjang (maksimal 120 karakter atau 20 kata).' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            try {
+                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                const stickerBuf =
+                    baseCmd === '.bratvid'
+                        ? await buildBratAnimatedSticker(bratText)
+                        : await buildBratStaticSticker(bratText);
+
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { sticker: stickerBuf },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+            } catch (err) {
+                console.error(`Detail Error ${baseCmd}:`, err);
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: `❌ Gagal membuat stiker ${baseCmd}: ${err.message}` },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+            }
+            return;
+        }
+
+        // === KONTROL ANTI-DELETE (.antidelete - KHUSUS OWNER) ===
+        if (baseCmd === '.antidelete' || baseCmd === '.antidel') {
+            if (!isOwner) return;
+
+            const subArg = (parts[1] || '').toLowerCase();
+            if (subArg === 'on' || subArg === 'aktif' || subArg === '1') {
+                antiDeleteConfig.enabled = true;
+                saveAntiDeleteConfig();
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '✅ *Anti-Delete AKTIF.*\nPesan orang lain yang dihapus di grup maupun chat pribadi akan diteruskan ke Self-Chat (saluran diabaikan).' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            if (subArg === 'off' || subArg === 'mati' || subArg === '0') {
+                antiDeleteConfig.enabled = false;
+                antiDeleteStore.clear();
+                saveAntiDeleteConfig();
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '🛑 *Anti-Delete NONAKTIF.*\nCache pesan di memori telah dibersihkan.' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            const statusText = antiDeleteConfig.enabled ? 'AKTIF (ON)' : 'NONAKTIF (OFF)';
+            const sent = await sock.sendMessage(
+                remoteJid,
+                {
+                    text:
+                        `🗑️ *Status Anti-Delete:* *${statusText}*\n` +
+                        `• Pesan dipantau di RAM: *${antiDeleteStore.size} / ${MAX_ANTIDELETE_CACHE}*\n` +
+                        `• Saluran & pesan sendiri: *Diabaikan*\n\n` +
+                        `Ketik *.antidelete on* atau *.antidelete off* untuk mengatur.`
                 },
                 { quoted: msg }
             );
@@ -2984,31 +3836,124 @@ async function startBot() {
             return;
         }
 
-        // === PERINTAH .res (UBAH RESOLUSI VIDEO DI CHAT MAKS 720p) ===
-        if (baseCmd === '.res' || baseCmd === '.resolusi') {
-            const resMatch = (parts[1] || '').toLowerCase().match(/^(\d{3,4})p?$/);
-            if (!resMatch) {
+        // === PERINTAH .res / .resolusi / .hd (UBAH & TINGKATKAN RESOLUSI FOTO & VIDEO) ===
+        if (baseCmd === '.res' || baseCmd === '.resolusi' || baseCmd === '.hd') {
+            const rawArg = (parts[1] || '').toLowerCase().trim();
+            const isImageTarget = Boolean(activeMedia && activeMedia.type === 'imageMessage');
+            const isVideoTarget = Boolean(activeMedia && isVideo && !isSticker && !isAudio);
+
+            if (!isImageTarget && !isVideoTarget) {
                 const sent = await sock.sendMessage(
                     remoteJid,
-                    { text: '⚠️ Masukkan target resolusi (maksimal 720p).\nContoh: *.res 720p*, *.res 480p*, atau *.res 360p*' },
+                    {
+                        text:
+                            '⚠️ Kirim atau balas *Foto* maupun *Video* dengan perintah *.res* / *.resolusi*\n' +
+                            '• *Foto:* *.res hd*, *.res 2x*, *.res 4x*, *.res 1080p*, *.res 2k*, *.res 4k*\n' +
+                            '• *Video:* *.res 360p*, *.res 480p*, *.res 720p*, *.res 1080p*'
+                    },
                     { quoted: msg }
                 );
                 trackBotSentId(sent?.key?.id);
                 return;
             }
 
-            if (!activeMedia || !isVideo || isSticker || isAudio) {
-                const sent = await sock.sendMessage(
-                    remoteJid,
-                    { text: '⚠️ Balas atau kirim *video* yang ingin diubah resolusinya.' },
-                    { quoted: msg }
-                );
-                trackBotSentId(sent?.key?.id);
-                return;
-            }
-
-            const targetP = Math.min(720, Math.max(144, Number(resMatch[1])));
             const stamp = Date.now();
+
+            // JALUR A: TINGKATKAN RESOLUSI FOTO (HD / 2x / 3x / 4x / 1080p / 2K / 4K)
+            if (isImageTarget) {
+                const tempImgIn = path.join(__dirname, `res_img_in_${stamp}.jpg`);
+                const tempImgOut = path.join(__dirname, `res_img_out_${stamp}.jpg`);
+
+                try {
+                    await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                    const buf = await safeDownloadMedia(sock, activeMedia);
+                    fs.writeFileSync(tempImgIn, buf);
+
+                    const info = await getMediaInfo(tempImgIn);
+                    const origW = info.origW || 720;
+                    const origH = info.origH || 720;
+                    const maxSide = Math.max(origW, origH);
+
+                    let scaleFactor = 2;
+                    if (rawArg === '4x') scaleFactor = 4;
+                    else if (rawArg === '3x') scaleFactor = 3;
+                    else if (rawArg === '2x') scaleFactor = 2;
+                    else if (rawArg === '4k' || rawArg === '2160p') scaleFactor = Math.max(1.5, 3840 / maxSide);
+                    else if (rawArg === '2k' || rawArg === '1440p') scaleFactor = Math.max(1.5, 2560 / maxSide);
+                    else if (rawArg === '1080p' || rawArg === 'fhd') scaleFactor = Math.max(1.5, 1920 / maxSide);
+                    else if (rawArg === '720p') scaleFactor = Math.max(1.2, 1280 / maxSide);
+                    else if (rawArg === '480p') scaleFactor = 854 / maxSide;
+                    else if (rawArg === '360p') scaleFactor = 640 / maxSide;
+                    else {
+                        // Default (.res / .res hd / .hd): 2x upscale (minimal 1440px sisi terpanjang)
+                        scaleFactor = maxSide < 720 ? Math.ceil(1440 / maxSide) : 2;
+                    }
+
+                    if (maxSide * scaleFactor > 4096) {
+                        scaleFactor = Math.max(1, 4096 / maxSide);
+                    }
+
+                    const targetW = Math.max(2, Math.round((origW * scaleFactor) / 2) * 2);
+                    const targetH = Math.max(2, Math.round((origH * scaleFactor) / 2) * 2);
+
+                    await new Promise((resolve, reject) => {
+                        ffmpeg(tempImgIn)
+                            .videoFilters([
+                                `scale=${targetW}:${targetH}:flags=lanczos`,
+                                'hqdn3d=1.2:1.2:4:4',
+                                'unsharp=5:5:0.85:3:3:0.4',
+                                'eq=contrast=1.03:saturation=1.04'
+                            ])
+                            .outputOptions(['-q:v', '2'])
+                            .save(tempImgOut)
+                            .on('end', resolve)
+                            .on('error', reject);
+                    });
+
+                    const outSizeKB = (fs.statSync(tempImgOut).size / 1024).toFixed(0);
+                    const sent = await sock.sendMessage(
+                        remoteJid,
+                        {
+                            image: fs.readFileSync(tempImgOut),
+                            caption:
+                                `✨ *Resolusi Foto Ditingkatkan*\n` +
+                                `• Sebelum: *${origW}×${origH} px*\n` +
+                                `• Sesudah: *${targetW}×${targetH} px* (${outSizeKB} KB)`
+                        },
+                        { quoted: msg }
+                    );
+                    trackBotSentId(sent?.key?.id);
+                    rememberMediaMessage(sent);
+                    await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+                } catch (err) {
+                    await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                    const sent = await sock.sendMessage(remoteJid, { text: `Error .res foto: ${err.message}` }, { quoted: msg });
+                    trackBotSentId(sent?.key?.id);
+                } finally {
+                    if (fs.existsSync(tempImgIn)) fs.unlinkSync(tempImgIn);
+                    if (fs.existsSync(tempImgOut)) fs.unlinkSync(tempImgOut);
+                }
+                return;
+            }
+
+            // JALUR B: UBAH / TINGKATKAN RESOLUSI VIDEO (360p - 1080p)
+            let targetP = 720;
+            if (rawArg === 'hd' || rawArg === 'fhd' || rawArg === '1080p' || rawArg === '1080') {
+                targetP = 1080;
+            } else {
+                const resMatch = rawArg.match(/^(\d{3,4})p?$/);
+                if (!resMatch) {
+                    const sent = await sock.sendMessage(
+                        remoteJid,
+                        { text: '⚠️ Masukkan target resolusi video.\nContoh: *.res 1080p*, *.res 720p*, *.res 480p*, atau *.res 360p*' },
+                        { quoted: msg }
+                    );
+                    trackBotSentId(sent?.key?.id);
+                    return;
+                }
+                targetP = Math.min(1080, Math.max(144, Number(resMatch[1])));
+            }
+
             const tempVidIn = path.join(__dirname, `res_vid_in_${stamp}.mp4`);
             const tempVidOut = path.join(__dirname, `res_vid_out_${stamp}.mp4`);
 
@@ -3031,7 +3976,10 @@ async function startBot() {
                     remoteJid,
                     {
                         video: fs.readFileSync(tempVidOut),
-                        caption: `🎞️ Resolusi disesuaikan ke *${actualShortP}p* (${outSizeMB} MB)`
+                        caption:
+                            `🎞️ *Resolusi Video Disesuaikan*\n` +
+                            `• Sebelum: *${info.origW}×${info.origH} px*\n` +
+                            `• Sesudah: *${outInfo.origW}×${outInfo.origH} px* (*${actualShortP}p* • ${outSizeMB} MB)`
                     },
                     { quoted: msg }
                 );
@@ -3661,7 +4609,14 @@ async function startBot() {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         for (const m of messages) {
-            rememberMediaMessage(m);
+            const saved = rememberMediaMessage(m);
+            recordMessageForAntiDelete(m);
+            await checkAndHandleAntiDelete(sock, m);
+            const unwrapped = unwrapMessageContainer(m?.message);
+            const ext = extractMediaFromUnwrapped(unwrapped);
+            if (ext?.mediaData?.viewOnce) {
+                console.log('[RVO CACHE] Pesan 1x lihat direkam | ID:', m?.key?.id, '| Tersimpan:', saved);
+            }
             if (type === 'notify') {
                 await handleIncomingMessage(m, false);
             }
