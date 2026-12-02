@@ -1409,6 +1409,40 @@ async function preCacheViewOnceMedia(sock, waMsg) {
     return _task;
 }
 
+async function handlePdoResendResponse(sock, rawMessage, fallbackKey = null) {
+    try {
+        const pdoResp = rawMessage?.protocolMessage?.peerDataOperationRequestResponseMessage;
+        const results = pdoResp?.peerDataOperationResult;
+        if (!Array.isArray(results) || results.length === 0) return false;
+
+        let captured = false;
+        for (const item of results) {
+            const bytes = item?.placeholderMessageResendResponse?.webMessageInfoBytes;
+            if (!bytes || bytes.length === 0) continue;
+            try {
+                const decodedInfo = proto.WebMessageInfo.decode(Buffer.from(bytes));
+                if (!decodedInfo?.message) continue;
+                if (!decodedInfo.key && fallbackKey) {
+                    decodedInfo.key = fallbackKey;
+                }
+                console.log(
+                    `[RVO PDO] Paket media diterima dari HP utama | ID: ${decodedInfo.key?.id || '-'} | keys: ${Object.keys(decodedInfo.message).join(',')}`
+                );
+                rememberMediaMessage(decodedInfo);
+                recordMessageForAntiDelete(decodedInfo);
+                const saved = await preCacheViewOnceMedia(sock, decodedInfo);
+                if (saved) captured = true;
+            } catch (decErr) {
+                console.log('[RVO PDO DECODE WARN]:', decErr.message);
+            }
+        }
+        return captured;
+    } catch (err) {
+        console.log('[RVO PDO ERR]:', err.message);
+        return false;
+    }
+}
+
 function loadRvoFromVault(msgId, fallbackRemoteJid = '') {
     try {
         if (!fs.existsSync(RVO_VAULT_DIR)) return null;
@@ -3805,9 +3839,12 @@ async function startBot() {
                     fromMe: false,
                     participant: ctxInfo?.participant
                 });
-                await sleep(2500);
-                rvoVaultHit = loadRvoFromVault(rvoQuotedId, remoteJid);
             } catch {}
+            for (let w = 0; w < 10; w++) {
+                await sleep(400);
+                rvoVaultHit = loadRvoFromVault(rvoQuotedId, remoteJid);
+                if (rvoVaultHit) break;
+            }
         }
             const rvoCached = rvoQuotedId ? mediaStore.get(rvoQuotedId) : null;
             const rvoQuotedExt = extractMediaFromUnwrapped(unwrappedQuoted);
@@ -5787,16 +5824,27 @@ async function startBot() {
             const jidIn = m?.key?.remoteJid || '';
             if (jidIn && jidIn !== 'status@broadcast') {
                 const msgKeys = m?.message ? Object.keys(m.message).join(',') : 'NULL';
-                console.log(`[INCOMING] type=${type} | fromMe=${Boolean(m?.key?.fromMe)} | stub=${m?.messageStubType ?? '-'} | keys=${msgKeys}`);
+                const extraInfo = msgKeys === 'NULL'
+                    ? ` | id=${m?.key?.id || '-'} | jid=${jidIn}`
+                    : '';
+                console.log(`[INCOMING] type=${type} | fromMe=${Boolean(m?.key?.fromMe)} | stub=${m?.messageStubType ?? '-'} | keys=${msgKeys}${extraInfo}`);
             }
+
+            if (m?.message?.protocolMessage?.peerDataOperationRequestResponseMessage) {
+                await handlePdoResendResponse(sock, m.message, m.key);
+            }
+
             if (!m.message && !m.key?.fromMe && typeof sock.requestPlaceholderResend === 'function') {
                 sock.requestPlaceholderResend(m.key).catch(() => {});
+                setTimeout(() => {
+                    if (!loadRvoFromVault(m.key?.id, '')) {
+                        sock.requestPlaceholderResend(m.key).catch(() => {});
+                    }
+                }, 1200);
             }
+
             rememberMediaMessage(m);
             recordMessageForAntiDelete(m);
-            if (!m.message && m.messageStubType === 2 && !m.key?.fromMe && typeof sock.requestPlaceholderResend === 'function') {
-                sock.requestPlaceholderResend(m.key).catch(() => {});
-            }
             preCacheViewOnceMedia(sock, m);
             await checkAndHandleAntiDelete(sock, m);
             if (type === 'notify') {
@@ -5808,6 +5856,9 @@ async function startBot() {
     sock.ev.on('messages.update', async (updates) => {
         for (const { key, update } of updates) {
             if (update?.message) {
+                if (update.message?.protocolMessage?.peerDataOperationRequestResponseMessage) {
+                    await handlePdoResendResponse(sock, update.message, key);
+                }
                 const updatedWaMsg = {
                     key,
                     message: update.message,
