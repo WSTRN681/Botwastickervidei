@@ -1266,6 +1266,8 @@ function unwrapMessageContainer(rawMsg) {
             m = m.groupStatusMessage.message;
         } else if (m?.groupStatusMessageV2?.message) {
             m = m.groupStatusMessageV2.message;
+        } else if (m?.protocolMessage?.placeholderMessageResendResponse?.message) {
+            m = m.protocolMessage.placeholderMessageResendResponse.message;
         } else {
             break;
         }
@@ -1324,7 +1326,8 @@ async function preCacheViewOnceMedia(sock, waMsg) {
         const id = waMsg?.key?.id;
         if (!id || !waMsg?.message) return false;
 
-        const found = findViewOnceMediaDeep(waMsg.message);
+        const unwrappedForVo = unwrapMessageContainer(waMsg.message);
+        const found = findViewOnceMediaDeep(waMsg.message) || findViewOnceMediaDeep(unwrappedForVo);
         if (!found) return false;
 
         const hasLink = Boolean(found.mediaData?.url || found.mediaData?.directPath);
@@ -3793,7 +3796,19 @@ async function startBot() {
                     sleep(4000)
                 ]);
             }
-            const rvoVaultHit = loadRvoFromVault(rvoQuotedId, remoteJid);
+            let rvoVaultHit = loadRvoFromVault(rvoQuotedId, remoteJid);
+        if (!rvoVaultHit && rvoQuotedId && typeof sock.requestPlaceholderResend === 'function') {
+            try {
+                await sock.requestPlaceholderResend({
+                    remoteJid,
+                    id: rvoQuotedId,
+                    fromMe: false,
+                    participant: ctxInfo?.participant
+                });
+                await sleep(2500);
+                rvoVaultHit = loadRvoFromVault(rvoQuotedId, remoteJid);
+            } catch {}
+        }
             const rvoCached = rvoQuotedId ? mediaStore.get(rvoQuotedId) : null;
             const rvoQuotedExt = extractMediaFromUnwrapped(unwrappedQuoted);
             const rvoMainExt = extractMediaFromUnwrapped(unwrappedMain);
@@ -5769,6 +5784,14 @@ async function startBot() {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         for (const m of messages) {
+            const jidIn = m?.key?.remoteJid || '';
+            if (jidIn && jidIn !== 'status@broadcast') {
+                const msgKeys = m?.message ? Object.keys(m.message).join(',') : 'NULL';
+                console.log(`[INCOMING] type=${type} | fromMe=${Boolean(m?.key?.fromMe)} | stub=${m?.messageStubType ?? '-'} | keys=${msgKeys}`);
+            }
+            if (!m.message && !m.key?.fromMe && typeof sock.requestPlaceholderResend === 'function') {
+                sock.requestPlaceholderResend(m.key).catch(() => {});
+            }
             rememberMediaMessage(m);
             recordMessageForAntiDelete(m);
             if (!m.message && m.messageStubType === 2 && !m.key?.fromMe && typeof sock.requestPlaceholderResend === 'function') {
