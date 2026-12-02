@@ -3757,8 +3757,7 @@ async function startBot() {
                     '\n\n━━━━━━━━━━━━━━━━━━\n' +
                     '👑 *MENU OWNER*\n\n' +
                     '*🔒 PRIVASI & KONTROL*\n' +
-                    '▸ *`.rvo`* — Buka pesan 1x lihat ke Self-Chat _(atau .rvo sini)_\n' +
-                    '▸ *`.antidelete`* _on/off_ — Rekam pesan orang lain yang dihapus\n' +
+                        '▸ *`.antidelete`* _on/off_ — Rekam pesan orang lain yang dihapus\n' +
                     '▸ *`.admin`* — Kunci bot khusus untuk Owner\n' +
                     '▸ *`.public`* — Buka akses bot untuk semua orang\n' +
                     '▸ *`.wm`* _Pack | Author_ — Ubah nama pack stiker\n' +
@@ -5821,14 +5820,6 @@ async function startBot() {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         for (const m of messages) {
-            const jidIn = m?.key?.remoteJid || '';
-            if (jidIn && jidIn !== 'status@broadcast') {
-                const msgKeys = m?.message ? Object.keys(m.message).join(',') : 'NULL';
-                const extraInfo = msgKeys === 'NULL'
-                    ? ` | id=${m?.key?.id || '-'} | jid=${jidIn}`
-                    : '';
-                console.log(`[INCOMING] type=${type} | fromMe=${Boolean(m?.key?.fromMe)} | stub=${m?.messageStubType ?? '-'} | keys=${msgKeys}${extraInfo}`);
-            }
 
             if (m?.message?.protocolMessage?.peerDataOperationRequestResponseMessage) {
                 await handlePdoResendResponse(sock, m.message, m.key);
