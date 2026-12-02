@@ -1239,10 +1239,13 @@ function trackBotSentId(id) {
     }
 }
 
+const RVO_VAULT_DIR = path.join(__dirname, 'rvo_vault');
+const pendingRvoPromises = new Map();
+
 function unwrapMessageContainer(rawMsg) {
     if (!rawMsg) return null;
     let m = rawMsg;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 8; i++) {
         if (m?.ephemeralMessage?.message) {
             m = m.ephemeralMessage.message;
         } else if (m?.viewOnceMessage?.message) {
@@ -1253,11 +1256,214 @@ function unwrapMessageContainer(rawMsg) {
             m = m.viewOnceMessageV2Extension.message;
         } else if (m?.documentWithCaptionMessage?.message) {
             m = m.documentWithCaptionMessage.message;
+        } else if (m?.deviceSentMessage?.message) {
+            m = m.deviceSentMessage.message;
+        } else if (m?.editedMessage?.message) {
+            m = m.editedMessage.message;
+        } else if (m?.associatedChildMessage?.message) {
+            m = m.associatedChildMessage.message;
+        } else if (m?.groupStatusMessage?.message) {
+            m = m.groupStatusMessage.message;
+        } else if (m?.groupStatusMessageV2?.message) {
+            m = m.groupStatusMessageV2.message;
         } else {
             break;
         }
     }
     return m;
+}
+
+function findViewOnceMediaDeep(obj, depth = 0, insideViewOnce = false) {
+    if (!obj || typeof obj !== 'object' || depth > 10) return null;
+    const mediaKeys = ['imageMessage', 'videoMessage', 'audioMessage'];
+    for (const k of mediaKeys) {
+        if (obj[k] && typeof obj[k] === 'object') {
+            const isVo = insideViewOnce || Boolean(obj[k].viewOnce);
+            if (isVo) {
+                return { type: k, mediaData: obj[k], isViewOnce: true };
+            }
+        }
+    }
+    for (const [key, val] of Object.entries(obj)) {
+        if (!val || typeof val !== 'object') continue;
+        if (key === 'contextInfo' || key === 'quotedMessage') continue;
+        const nextVo = insideViewOnce || /viewonce/i.test(key);
+        const found = findViewOnceMediaDeep(val, depth + 1, nextVo);
+        if (found) return found;
+    }
+    return null;
+}
+
+function pruneRvoVault(maxItems = 50) {
+    try {
+        if (!fs.existsSync(RVO_VAULT_DIR)) return;
+        const jsonFiles = fs
+            .readdirSync(RVO_VAULT_DIR)
+            .filter((f) => f.endsWith('.json'))
+            .map((f) => {
+                const full = path.join(RVO_VAULT_DIR, f);
+                return { name: f, mtime: fs.statSync(full).mtimeMs };
+            })
+            .sort((a, b) => b.mtime - a.mtime);
+
+        for (const old of jsonFiles.slice(maxItems)) {
+            const base = old.name.slice(0, -5);
+            try { fs.unlinkSync(path.join(RVO_VAULT_DIR, `${base}.json`)); } catch {}
+            try { fs.unlinkSync(path.join(RVO_VAULT_DIR, `${base}.bin`)); } catch {}
+        }
+    } catch {}
+}
+
+async function preCacheViewOnceMedia(sock, waMsg) {
+    const _rvoId = waMsg?.key?.id;
+    if (_rvoId && pendingRvoPromises.has(_rvoId)) {
+        return pendingRvoPromises.get(_rvoId);
+    }
+    const _task = (async () => {
+    try {
+        const id = waMsg?.key?.id;
+        if (!id || !waMsg?.message) return false;
+
+        const found = findViewOnceMediaDeep(waMsg.message);
+        if (!found) return false;
+
+        const hasLink = Boolean(found.mediaData?.url || found.mediaData?.directPath);
+        console.log(
+            `[RVO INSPECT] Terdeteksi 1x lihat | ID: ${id} | fromMe: ${Boolean(waMsg.key?.fromMe)} | tipe: ${found.type} | linkAktif: ${hasLink}`
+        );
+
+        if (!hasLink) {
+            return false;
+        }
+
+        if (!fs.existsSync(RVO_VAULT_DIR)) {
+            fs.mkdirSync(RVO_VAULT_DIR, { recursive: true });
+        }
+
+        const binPath = path.join(RVO_VAULT_DIR, `${id}.bin`);
+        const metaPath = path.join(RVO_VAULT_DIR, `${id}.json`);
+        if (fs.existsSync(binPath) && fs.statSync(binPath).size > 0) {
+            return true;
+        }
+
+        let buf = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+                buf = await safeDownloadMedia(sock, {
+                    type: found.type,
+                    mediaData: found.mediaData,
+                    key: waMsg.key
+                });
+                if (buf && buf.length > 0) break;
+            } catch (dlErr) {
+                if (attempt === 3) throw dlErr;
+                await sleep(800);
+            }
+        }
+        if (!buf || buf.length === 0) return false;
+
+        const meta = {
+            id,
+            remoteJid: waMsg.key?.remoteJid || '',
+            remoteJidAlt: waMsg.key?.remoteJidAlt || '',
+            fromMe: Boolean(waMsg.key?.fromMe),
+            senderJid:
+                waMsg.key?.participantPn ||
+                waMsg.key?.senderPn ||
+                waMsg.key?.remoteJidAlt ||
+                waMsg.key?.participant ||
+                waMsg.key?.remoteJid ||
+                '',
+            pushName: waMsg.pushName || '',
+            type: found.type,
+            mimetype: found.mediaData?.mimetype || '',
+            ptt: Boolean(found.mediaData?.ptt),
+            seconds: found.mediaData?.seconds || null,
+            caption: (found.mediaData?.caption || '').trim(),
+            receivedAt: getAntiDeleteTimestampMs(waMsg)
+        };
+
+        fs.writeFileSync(binPath, buf);
+        fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+        pruneRvoVault(50);
+        console.log(`[RVO VAULT] Berhasil diamankan (${found.type}, ${buf.length} bytes) | ID: ${id}`);
+        return true;
+    } catch (err) {
+        console.log('[RVO VAULT WARN]:', err.message);
+        return false;
+    }
+    })();
+    if (_rvoId) {
+        pendingRvoPromises.set(_rvoId, _task);
+        _task.finally(() => pendingRvoPromises.delete(_rvoId));
+    }
+    return _task;
+}
+
+function loadRvoFromVault(msgId, fallbackRemoteJid = '') {
+    try {
+        if (!fs.existsSync(RVO_VAULT_DIR)) return null;
+
+        if (msgId) {
+            const directBin = path.join(RVO_VAULT_DIR, `${msgId}.bin`);
+            const directMeta = path.join(RVO_VAULT_DIR, `${msgId}.json`);
+            if (fs.existsSync(directBin) && fs.existsSync(directMeta)) {
+                const buffer = fs.readFileSync(directBin);
+                const meta = JSON.parse(fs.readFileSync(directMeta, 'utf8'));
+                if (buffer && buffer.length > 0) return { buffer, meta };
+            }
+        }
+
+        const cutoff = Date.now() - 60 * 60 * 1000;
+        const allItems = fs
+            .readdirSync(RVO_VAULT_DIR)
+            .filter((f) => f.endsWith('.json'))
+            .map((f) => {
+                try {
+                    return JSON.parse(fs.readFileSync(path.join(RVO_VAULT_DIR, f), 'utf8'));
+                } catch {
+                    return null;
+                }
+            })
+            .filter((m) => m && (m.receivedAt || 0) >= cutoff)
+            .sort((a, b) => (b.receivedAt || 0) - (a.receivedAt || 0));
+
+        if (fallbackRemoteJid) {
+            const targetDigits = extractDigits(fallbackRemoteJid);
+            const matched = allItems.filter((m) => {
+                if (m.remoteJid === fallbackRemoteJid || m.remoteJidAlt === fallbackRemoteJid) return true;
+                const d1 = extractDigits(m.remoteJid || '');
+                const d2 = extractDigits(m.remoteJidAlt || '');
+                const d3 = extractDigits(m.senderJid || '');
+                return Boolean(targetDigits && (targetDigits === d1 || targetDigits === d2 || targetDigits === d3));
+            });
+
+            for (const cand of matched) {
+                const binPath = path.join(RVO_VAULT_DIR, `${cand.id}.bin`);
+                if (fs.existsSync(binPath)) {
+                    const buffer = fs.readFileSync(binPath);
+                    if (buffer && buffer.length > 0) return { buffer, meta: cand };
+                }
+            }
+
+            // Fallback lintas @lid <-> @s.whatsapp.net untuk chat pribadi dalam 15 menit terakhir
+            if (!fallbackRemoteJid.endsWith('@g.us')) {
+                const recentPrivate = allItems.filter(
+                    (m) => !m.fromMe && !String(m.remoteJid || '').endsWith('@g.us') && (Date.now() - (m.receivedAt || 0)) <= 15 * 60 * 1000
+                );
+                for (const cand of recentPrivate) {
+                    const binPath = path.join(RVO_VAULT_DIR, `${cand.id}.bin`);
+                    if (fs.existsSync(binPath)) {
+                        const buffer = fs.readFileSync(binPath);
+                        if (buffer && buffer.length > 0) return { buffer, meta: cand };
+                    }
+                }
+            }
+        }
+        return null;
+    } catch {
+        return null;
+    }
 }
 
 function getContextInfo(unwrappedMsg) {
@@ -1382,7 +1588,7 @@ async function safeDownloadMedia(sock, targetInfo) {
     const media = targetInfo.mediaData;
     if (!media?.url && !media?.directPath) {
         throw new Error(
-            'Media lama di Self-Chat tidak lagi menyimpan link unduhan WhatsApp. Kirim ulang medianya (atau teruskan ulang), lalu balas dengan perintahnya.'
+            'Media tidak menyimpan link unduhan aktif (kemungkinan pesan 1x lihat dikirim sebelum bot menyala atau sudah kadaluarsa dari server WhatsApp).'
         );
     }
 
@@ -3105,6 +3311,7 @@ async function startBot() {
                 'auth_session',
                 'schedules.json',
                 'settings.json',
+                'rvo_vault',
                 'sticker_audio_vault.json',
                 'index.js',
                 'package.json',
@@ -3565,7 +3772,6 @@ async function startBot() {
             const destinationJid = sendHere ? remoteJid : targetSelfJid;
             const isStealthMode = !sendHere && !isSelfChat;
 
-            // Hapus pesan perintah .rvo milik owner secara diam-diam di chat asal
             if (isStealthMode) {
                 try {
                     await sock.sendMessage(remoteJid, { delete: msg.key });
@@ -3575,12 +3781,35 @@ async function startBot() {
             }
 
             const rvoQuotedId = ctxInfo?.stanzaId || '';
+            if (pendingRvoPromises.size > 0) {
+                await Promise.race([
+                    Promise.allSettled([...pendingRvoPromises.values()]),
+                    sleep(4000)
+                ]);
+            }
+            const rvoVaultHit = loadRvoFromVault(rvoQuotedId, remoteJid);
             const rvoCached = rvoQuotedId ? mediaStore.get(rvoQuotedId) : null;
             const rvoQuotedExt = extractMediaFromUnwrapped(unwrappedQuoted);
             const rvoMainExt = extractMediaFromUnwrapped(unwrappedMain);
 
             let rvoTarget = null;
-            if (rvoCached && (rvoCached.mediaData?.url || rvoCached.mediaData?.directPath || rvoCached.mediaData?.mediaKey)) {
+            if (rvoVaultHit) {
+                rvoTarget = {
+                    type: rvoVaultHit.meta.type,
+                    mediaData: {
+                        caption: rvoVaultHit.meta.caption,
+                        mimetype: rvoVaultHit.meta.mimetype,
+                        ptt: rvoVaultHit.meta.ptt,
+                        seconds: rvoVaultHit.meta.seconds
+                    },
+                    key: {
+                        remoteJid: rvoVaultHit.meta.remoteJid || remoteJid,
+                        id: rvoVaultHit.meta.id,
+                        fromMe: Boolean(rvoVaultHit.meta.fromMe)
+                    },
+                    meta: rvoVaultHit.meta
+                };
+            } else if (rvoCached && (rvoCached.mediaData?.url || rvoCached.mediaData?.directPath)) {
                 rvoTarget = {
                     type: rvoQuotedExt?.type || rvoCached.type,
                     mediaData: { ...(rvoQuotedExt?.mediaData || {}), ...rvoCached.mediaData },
@@ -3625,7 +3854,9 @@ async function startBot() {
             }
 
             try {
-                const mediaBuffer = await safeDownloadMedia(sock, rvoTarget);
+                const mediaBuffer = rvoVaultHit
+                    ? rvoVaultHit.buffer
+                    : await safeDownloadMedia(sock, rvoTarget);
 
                 const candidates = [
                     ctxInfo?.participantPn,
@@ -3730,13 +3961,13 @@ async function startBot() {
                 if (!isStealthMode) {
                     await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
                 }
-                const isOwnSelfViewOnce = isSelfChat && Boolean(rvoTarget.key?.fromMe);
-                const friendlyError = isOwnSelfViewOnce
-                    ? 'Pesan 1x lihat yang dikirim *oleh akunmu sendiri* di Self-Chat tidak menyertakan link unduhan ke perangkat tertaut.\n_Tips: Minta teman mengirim foto/video/VN 1x lihat di chat pribadi atau grup, lalu balas dengan *.rvo*._'
+                const isSelfSentVo = Boolean(rvoTarget?.key?.fromMe) && !rvoVaultHit;
+                const finalRvoErr = isSelfSentVo
+                    ? 'Pesan 1x lihat yang dikirim *oleh akunmu sendiri* diblokir oleh server WhatsApp agar tidak menyertakan link unduhan ke perangkat tertaut (Termux).\n_Cara tes: Minta *akun lain / teman* mengirim foto, video, atau VN 1x lihat ke chat ini atau grup, lalu balas dengan *.rvo*._'
                     : err.message;
                 const failMsg = await sock.sendMessage(
                     destinationJid,
-                    { text: `❌ *Error .rvo:* ${friendlyError}` },
+                    { text: `❌ *Error .rvo:* ${finalRvoErr}` },
                     sendHere ? { quoted: msg } : {}
                 );
                 trackBotSentId(failMsg?.key?.id);
@@ -5532,22 +5763,30 @@ async function startBot() {
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         for (const m of messages) {
-            const saved = rememberMediaMessage(m);
+            rememberMediaMessage(m);
             recordMessageForAntiDelete(m);
+            preCacheViewOnceMedia(sock, m);
             await checkAndHandleAntiDelete(sock, m);
-            const unwrapped = unwrapMessageContainer(m?.message);
-            const ext = extractMediaFromUnwrapped(unwrapped);
-            if (ext?.mediaData?.viewOnce) {
-                console.log('[RVO CACHE] Pesan 1x lihat direkam | ID:', m?.key?.id, '| Tersimpan:', saved);
-            }
             if (type === 'notify') {
-                await handleIncomingMessage(m, false);
+                handleIncomingMessage(m, false).catch((e) => console.error('[MSG HANDLER ERROR]:', e));
             }
         }
     });
 
     sock.ev.on('messages.update', async (updates) => {
         for (const { key, update } of updates) {
+            if (update?.message) {
+                const updatedWaMsg = {
+                    key,
+                    message: update.message,
+                    pushName: update.pushName || '',
+                    messageTimestamp: update.messageTimestamp
+                };
+                rememberMediaMessage(updatedWaMsg);
+                recordMessageForAntiDelete(updatedWaMsg);
+                preCacheViewOnceMedia(sock, updatedWaMsg);
+            }
+
             const editedContent =
                 update?.message?.editedMessage?.message ||
                 update?.message?.protocolMessage?.editedMessage;
