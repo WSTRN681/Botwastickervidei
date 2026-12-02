@@ -76,7 +76,7 @@ try {
                 const ScanReader = isRawBytes ? CachedProtoReader : reader.constructor;
                 const seenFields = [];
                 if (buf && endPos > startPos && ScanReader) {
-                    const scanReader = new ScanReader(buf.subarray(startPos, endPos));
+                    const scanReader = new ScanReader(Buffer.from(buf.subarray(startPos, endPos)));
                     while (scanReader.pos < scanReader.len) {
                         const tag = scanReader.uint32();
                         const fieldNo = tag >>> 3;
@@ -115,6 +115,52 @@ try {
 
         StickerMsg._audioPatched = true;
         console.log('[INFO] Binary Encoder StickerMessage.audioMessage (Field 26) berhasil di-patch!');
+
+    const RootMsg = proto.Message;
+    if (RootMsg && AudioMsg && !RootMsg._outerStickerAudioPatched) {
+        const origMsgDecode = RootMsg.decode.bind(RootMsg);
+        RootMsg.decode = function (reader, length) {
+            const isRawBytes = reader instanceof Uint8Array;
+            const startPos = isRawBytes ? 0 : reader.pos;
+            const decoded = origMsgDecode(reader, length);
+            try {
+                if (decoded?.stickerMessage && decoded?.audioMessage && !decoded.stickerMessage.audioMessage) {
+                    decoded.stickerMessage.audioMessage = decoded.audioMessage;
+                }
+                const buf = isRawBytes ? reader : reader.buf;
+                const endPos = isRawBytes ? (length === undefined ? reader.length : length) : reader.pos;
+                const ReaderCtor = isRawBytes ? null : reader.constructor;
+                if (decoded?.stickerMessage && !decoded.stickerMessage.audioMessage && buf && endPos > startPos && ReaderCtor) {
+                    const scan = new ReaderCtor(Buffer.from(buf.subarray(startPos, endPos)));
+                    const outerFields = [];
+                    while (scan.pos < scan.len) {
+                        const tag = scan.uint32();
+                        const fNo = tag >>> 3;
+                        const wType = tag & 7;
+                        outerFields.push(`${fNo}:${wType}`);
+                        if (wType === 2) {
+                            const sLen = scan.uint32();
+                            const sEnd = scan.pos + sLen;
+                            try {
+                                const cand = AudioMsg.decode(scan, sLen);
+                                if (cand && cand.mediaKey && (cand.url || cand.directPath) && cand.mimetype?.includes('audio')) {
+                                    decoded.stickerMessage.audioMessage = cand;
+                                }
+                            } catch {}
+                            scan.pos = sEnd;
+                        } else {
+                            scan.skipType(wType);
+                        }
+                    }
+                    if (outerFields.length > 0) {
+                        console.log('[OUTER MSG FIELDS]', outerFields.join(', '), '| stickerAudio:', Boolean(decoded.stickerMessage.audioMessage));
+                    }
+                }
+            } catch {}
+            return decoded;
+        };
+        RootMsg._outerStickerAudioPatched = true;
+    }
     }
 } catch (e) {
     console.log('[WARN] Gagal patch Protobuf:', e.message);
@@ -396,6 +442,446 @@ async function buildBratAnimatedSticker(text) {
     }
 }
 
+// === GENERATOR STIKER MEME FONT IMPACT (.meme, .memeatas, .memebawah) ===
+const MEME_FONT_PATH = path.join(__dirname, 'fonts', 'Impact.ttf');
+const STICKER_AUDIO_VAULT_PATH = path.join(__dirname, 'sticker_audio_vault.json');
+const stickerAudioVault = new Map();
+
+function getStickerShaKey(mediaObj) {
+    const sha = mediaObj?.fileSha256;
+    if (!sha) return '';
+    if (Buffer.isBuffer(sha)) return sha.toString('base64');
+    if (sha instanceof Uint8Array || Array.isArray(sha)) return Buffer.from(sha).toString('base64');
+    if (sha?.type === 'Buffer' && Array.isArray(sha.data)) return Buffer.from(sha.data).toString('base64');
+    if (typeof sha === 'string') return sha;
+    if (typeof sha === 'object') {
+        const numKeys = Object.keys(sha).filter((x) => /^\d+$/.test(x));
+        if (numKeys.length > 0) {
+            const arr = new Uint8Array(numKeys.length);
+            for (let i = 0; i < numKeys.length; i++) arr[i] = Number(sha[String(i)]) || 0;
+            return Buffer.from(arr).toString('base64');
+        }
+    }
+    return '';
+}
+
+function loadStickerAudioVault() {
+    try {
+        if (!fs.existsSync(STICKER_AUDIO_VAULT_PATH)) return;
+        const entries = JSON.parse(fs.readFileSync(STICKER_AUDIO_VAULT_PATH, 'utf8'));
+        if (Array.isArray(entries)) {
+            for (const [k, v] of entries) {
+                if (k && v?.audioMessage) {
+                    reviveMediaBuffers(v.audioMessage);
+                    stickerAudioVault.set(k, v);
+                }
+            }
+        }
+    } catch {}
+}
+
+function saveStickerAudioVault() {
+    try {
+        const entries = Array.from(stickerAudioVault.entries()).slice(-500);
+        stickerAudioVault.clear();
+        for (const [k, v] of entries) stickerAudioVault.set(k, v);
+        fs.writeFileSync(STICKER_AUDIO_VAULT_PATH, JSON.stringify(entries, null, 2), 'utf8');
+    } catch {}
+}
+
+function recordStickerAudioInVault(stickerMedia) {
+    try {
+        const shaKey = getStickerShaKey(stickerMedia);
+        const aud = stickerMedia?.audioMessage;
+        if (!shaKey || !aud || (!aud.url && !aud.directPath)) return;
+        reviveMediaBuffers(aud);
+        stickerAudioVault.set(shaKey, {
+            audioMessage: aud,
+            seconds: Number(aud.seconds) || 5,
+            savedAt: Date.now()
+        });
+        saveStickerAudioVault();
+    } catch {}
+}
+
+loadStickerAudioVault();
+
+const EMOJI_CACHE_DIR = path.join(__dirname, 'fonts', 'emoji_cache');
+const emojiPictographicRegex = /\p{Extended_Pictographic}/u;
+const graphemeSegmenter = typeof Intl !== 'undefined' && Intl.Segmenter
+    ? new Intl.Segmenter('en', { granularity: 'grapheme' })
+    : null;
+
+function resolveMemeFontPath() {
+    const candidates = [
+        MEME_FONT_PATH,
+        '/system/fonts/Roboto-Bold.ttf',
+        '/system/fonts/NotoSans-Bold.ttf',
+        '/system/fonts/DroidSans-Bold.ttf'
+    ];
+    return candidates.find((p) => fs.existsSync(p) && fs.statSync(p).size > 5000) || null;
+}
+
+function escapeFfmpegFilterPath(filePath) {
+    return String(filePath).replace(/\\/g, '/').replace(/:/g, '\\:');
+}
+
+function segmentMemeLine(str) {
+    const graphemes = graphemeSegmenter
+        ? Array.from(graphemeSegmenter.segment(str), (s) => s.segment)
+        : Array.from(str);
+    const tokens = [];
+    let textBuf = '';
+    for (const g of graphemes) {
+        if (g === '\uFE0F' || g === '\uFE0E') continue;
+        if (emojiPictographicRegex.test(g)) {
+            if (textBuf) {
+                tokens.push({ type: 'text', value: textBuf });
+                textBuf = '';
+            }
+            tokens.push({ type: 'emoji', value: g });
+        } else {
+            textBuf += g;
+        }
+    }
+    if (textBuf) {
+        tokens.push({ type: 'text', value: textBuf });
+    }
+    return tokens;
+}
+
+function measureCharUnits(ch) {
+    if ('I1l|!.,:;\'"` '.includes(ch)) return 0.56;
+    if ('WM@%#&'.includes(ch)) return 1.32;
+    if ('Jfrt()-[]/\\'.includes(ch)) return 0.72;
+    return 1.0;
+}
+
+function measureTextUnits(str) {
+    const graphemes = graphemeSegmenter
+        ? Array.from(graphemeSegmenter.segment(str), (s) => s.segment)
+        : Array.from(str);
+    let units = 0;
+    for (const g of graphemes) {
+        if (g === '\uFE0F' || g === '\uFE0E') continue;
+        if (emojiPictographicRegex.test(g)) {
+            units += 2.35;
+        } else {
+            units += measureCharUnits(g);
+        }
+    }
+    return units;
+}
+
+function emojiToCodepoints(emoji) {
+    const cps = [];
+    for (const ch of emoji) {
+        const cp = ch.codePointAt(0);
+        if (cp !== undefined) cps.push(cp.toString(16).toLowerCase());
+    }
+    return cps;
+}
+
+async function getEmojiPngPath(emoji) {
+    try {
+        if (!fs.existsSync(EMOJI_CACHE_DIR)) {
+            fs.mkdirSync(EMOJI_CACHE_DIR, { recursive: true });
+        }
+        const cps = emojiToCodepoints(emoji);
+        if (cps.length === 0) return null;
+
+        const hasZwj = cps.includes('200d');
+        const primarySlug = (hasZwj ? cps : cps.filter((c) => c !== 'fe0f')).join('-');
+        const altSlug = cps.join('-');
+        const notoSlug = cps.filter((c) => c !== 'fe0f').join('_');
+
+        const cacheFile = path.join(EMOJI_CACHE_DIR, `${primarySlug}.png`);
+        if (fs.existsSync(cacheFile) && fs.statSync(cacheFile).size > 100) {
+            return cacheFile;
+        }
+
+        const candidateUrls = [
+            `https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/${primarySlug}.png`,
+            `https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/${altSlug}.png`,
+            `https://raw.githubusercontent.com/googlefonts/noto-emoji/main/png/72/emoji_u${notoSlug}.png`
+        ];
+
+        for (const url of candidateUrls) {
+            try {
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 5000);
+                const res = await fetch(url, { signal: ctrl.signal });
+                clearTimeout(timer);
+                if (res.ok) {
+                    const buf = Buffer.from(await res.arrayBuffer());
+                    if (buf.length > 100 && buf[0] === 0x89 && buf[1] === 0x50) {
+                        fs.writeFileSync(cacheFile, buf);
+                        return cacheFile;
+                    }
+                }
+            } catch {}
+        }
+    } catch {}
+    return null;
+}
+
+function wrapMemeText(rawText) {
+    const upper = String(rawText || '').replace(/\s+/g, ' ').trim().toUpperCase();
+    if (!upper) return { lines: [], fontSize: 52, lineHeight: 58 };
+
+    const usableWidth = 444;
+    const charWidthRatio = 0.51;
+    const totalUnits = measureTextUnits(upper);
+
+    // Pertahankan 1 baris penuh selama masih muat dengan ukuran huruf >= 38px
+    const singleLineMaxFont = Math.floor(usableWidth / Math.max(1, totalUnits * charWidthRatio));
+    if (singleLineMaxFont >= 38) {
+        const fontSize = Math.min(72, singleLineMaxFont);
+        return {
+            lines: [upper],
+            fontSize,
+            lineHeight: Math.round(fontSize * 1.15)
+        };
+    }
+
+    const words = upper.split(' ').filter(Boolean);
+    let fontSize = totalUnits <= 36 ? 46 : 40;
+    let lines = [];
+
+    while (fontSize >= 26) {
+        const maxUnits = usableWidth / (fontSize * charWidthRatio);
+        lines = [];
+        let current = '';
+
+        for (const w of words) {
+            if (measureTextUnits(w) > maxUnits) {
+                if (current) {
+                    lines.push(current);
+                    current = '';
+                }
+                const wGraphemes = graphemeSegmenter
+                    ? Array.from(graphemeSegmenter.segment(w), (s) => s.segment)
+                    : Array.from(w);
+                let chunk = '';
+                for (const g of wGraphemes) {
+                    if (measureTextUnits(chunk + g) <= maxUnits) {
+                        chunk += g;
+                    } else {
+                        if (chunk) lines.push(chunk);
+                        chunk = g;
+                    }
+                }
+                if (chunk) current = chunk;
+                continue;
+            }
+            const candidate = current ? `${current} ${w}` : w;
+            if (measureTextUnits(candidate) <= maxUnits) {
+                current = candidate;
+            } else {
+                if (current) lines.push(current);
+                current = w;
+            }
+        }
+        if (current) lines.push(current);
+
+        if (lines.length <= 3) break;
+        fontSize -= 3;
+    }
+
+    const finalLines = lines.slice(0, 4);
+    return { lines: finalLines, fontSize, lineHeight: Math.round(fontSize * 1.14) };
+}
+
+async function buildMemeOverlayPng(topText, bottomText, tempFilesList, stamp) {
+    const ovlPath = path.join(__dirname, `meme_ovl_${stamp}.png`);
+    tempFilesList.push(ovlPath);
+
+    const fontPath = resolveMemeFontPath();
+    const fontOpt = fontPath ? `fontfile='${escapeFfmpegFilterPath(fontPath)}':` : '';
+    const marginY = 26;
+    const charWidthRatio = 0.51;
+
+    const drawtextFilters = [];
+    const emojiPlacements = [];
+    let txtCounter = 0;
+
+    async function layoutZone(lines, fontSize, lineHeight, isBottom) {
+        const totalH = lines.length * lineHeight;
+        for (let idx = 0; idx < lines.length; idx++) {
+            const line = lines[idx];
+            const yPos = isBottom
+                ? Math.max(marginY, 512 - marginY - totalH + idx * lineHeight)
+                : marginY + idx * lineHeight;
+
+            const rawTokens = segmentMemeLine(line);
+            const resolvedTokens = [];
+
+            const emojiGap = Math.max(8, Math.round(fontSize * 0.16));
+            for (let tIdx = 0; tIdx < rawTokens.length; tIdx++) {
+                const tok = rawTokens[tIdx];
+                if (tok.type === 'text') {
+                    const wPx = Math.ceil(measureTextUnits(tok.value) * (fontSize * charWidthRatio));
+                    resolvedTokens.push({ type: 'text', value: tok.value, widthPx: wPx });
+                } else {
+                    const pngPath = await getEmojiPngPath(tok.value);
+                    if (pngPath) {
+                        const emojiSize = Math.max(18, Math.round(fontSize * 0.90));
+                        const padLeft = resolvedTokens.length > 0 ? emojiGap : 0;
+                        const padRight = tIdx < rawTokens.length - 1 ? emojiGap : 0;
+                        resolvedTokens.push({
+                            type: 'emoji',
+                            pngPath,
+                            padLeft,
+                            padRight,
+                            widthPx: padLeft + emojiSize + padRight,
+                            emojiSize
+                        });
+                    }
+                }
+            }
+
+            const totalLineW = resolvedTokens.reduce((acc, t) => acc + t.widthPx, 0);
+            let curX = Math.max(14, Math.round((512 - totalLineW) / 2));
+            const borderW = Math.max(2, Math.round(fontSize * 0.085));
+
+            for (const tok of resolvedTokens) {
+                if (tok.type === 'text') {
+                    const txtFile = path.join(__dirname, `meme_txt_${stamp}_${txtCounter++}.txt`);
+                    fs.writeFileSync(txtFile, tok.value, 'utf8');
+                    tempFilesList.push(txtFile);
+
+                    drawtextFilters.push(
+                        `drawtext=${fontOpt}textfile='${escapeFfmpegFilterPath(txtFile)}':fontcolor=white:borderw=${borderW}:bordercolor=black:fontsize=${fontSize}:x=${curX}:y=${yPos}`
+                    );
+                    curX += Math.round(tok.widthPx);
+                } else {
+                    emojiPlacements.push({
+                        pngPath: tok.pngPath,
+                        x: curX + (tok.padLeft || 0),
+                        y: Math.max(0, yPos - Math.round(fontSize * 0.03)),
+                        size: tok.emojiSize
+                    });
+                    curX += tok.widthPx;
+                }
+            }
+        }
+    }
+
+    const topLayout = wrapMemeText(topText);
+    const bottomLayout = wrapMemeText(bottomText);
+    await layoutZone(topLayout.lines, topLayout.fontSize, topLayout.lineHeight, false);
+    await layoutZone(bottomLayout.lines, bottomLayout.fontSize, bottomLayout.lineHeight, true);
+
+    const ffArgs = ['-y', '-f', 'lavfi', '-i', 'color=c=black@0.0:s=512x512:d=1,format=rgba'];
+    for (const em of emojiPlacements) {
+        ffArgs.push('-i', em.pngPath);
+    }
+
+    const filterParts = [];
+    const baseTextChain = drawtextFilters.length > 0 ? `format=rgba,${drawtextFilters.join(',')}` : 'format=rgba';
+    filterParts.push(`[0:v]${baseTextChain}[txt]`);
+
+    let lastLabel = 'txt';
+    emojiPlacements.forEach((em, idx) => {
+        const inIdx = idx + 1;
+        const emLabel = `em${idx}`;
+        const outLabel = `v${idx}`;
+        filterParts.push(`[${inIdx}:v]format=rgba,scale=${em.size}:${em.size}:flags=lanczos[${emLabel}]`);
+        filterParts.push(`[${lastLabel}][${emLabel}]overlay=${em.x}:${em.y}:format=auto[${outLabel}]`);
+        lastLabel = outLabel;
+    });
+
+    ffArgs.push('-filter_complex', filterParts.join(';'), '-map', `[${lastLabel}]`, '-frames:v', '1', '-pix_fmt', 'rgba', '-c:v', 'png', ovlPath);
+    await execFileAsync('ffmpeg', ffArgs);
+    return ovlPath;
+}
+
+function runFfmpegMemeWebp(inputPath, outputPath, isVideo, maxSeconds, size, fps, quality, autoCrop, overlayPngPath) {
+    return new Promise((resolve, reject) => {
+        const baseVf = buildScaleFilter(size, 'auto', autoCrop);
+        const complexGraph = isVideo
+            ? `[0:v]${baseVf},fps=${fps}[bg];[1:v]format=rgba,scale=${size}:${size}:flags=lanczos[ovl];[bg][ovl]overlay=0:0:format=auto,format=yuva420p[out]`
+            : `[0:v]${baseVf}[bg];[1:v]format=rgba,scale=${size}:${size}:flags=lanczos[ovl];[bg][ovl]overlay=0:0:format=auto,format=yuva420p[out]`;
+
+        const cmd = ffmpeg(inputPath).input(overlayPngPath);
+        const args = isVideo
+            ? [
+                  '-filter_complex', complexGraph,
+                  '-map', '[out]',
+                  '-loop', '0',
+                  '-t', String(maxSeconds),
+                  '-quality', String(quality),
+                  '-compression_level', '3',
+                  '-an',
+                  '-fps_mode', 'vfr'
+              ]
+            : [
+                  '-filter_complex', complexGraph,
+                  '-map', '[out]',
+                  '-vframes', '1',
+                  '-quality', '85'
+              ];
+
+        cmd.outputOptions(args)
+            .toFormat('webp')
+            .save(outputPath)
+            .on('end', () => resolve(outputPath))
+            .on('error', (err) => reject(err));
+    });
+}
+
+async function renderMemeStickerWebp(inputPath, outputPath, isVideo, maxSeconds, autoCrop, topText, bottomText, tempFilesList, stamp) {
+    const overlayPngPath = await buildMemeOverlayPng(topText, bottomText, tempFilesList, stamp);
+
+    if (!isVideo) {
+        return runFfmpegMemeWebp(inputPath, outputPath, false, 1, 512, 1, 85, autoCrop, overlayPngPath);
+    }
+
+    let presets;
+    if (maxSeconds <= 4) {
+        presets = [
+            { size: 384, fps: 10, quality: 65 },
+            { size: 320, fps: 8, quality: 52 },
+            { size: 256, fps: 7, quality: 42 }
+        ];
+    } else if (maxSeconds <= 10) {
+        presets = [
+            { size: 320, fps: 9, quality: 58 },
+            { size: 256, fps: 8, quality: 46 },
+            { size: 224, fps: 7, quality: 38 }
+        ];
+    } else if (maxSeconds <= 18) {
+        presets = [
+            { size: 256, fps: 8, quality: 48 },
+            { size: 224, fps: 7, quality: 38 },
+            { size: 192, fps: 6, quality: 30 }
+        ];
+    } else {
+        presets = [
+            { size: 224, fps: 6, quality: 38 },
+            { size: 192, fps: 5, quality: 30 },
+            { size: 160, fps: 5, quality: 24 }
+        ];
+    }
+
+    for (const preset of presets) {
+        await runFfmpegMemeWebp(
+            inputPath,
+            outputPath,
+            true,
+            maxSeconds,
+            preset.size,
+            preset.fps,
+            preset.quality,
+            autoCrop,
+            overlayPngPath
+        );
+        const sizeKB = fs.statSync(outputPath).size / 1024;
+        if (sizeKB <= 965) return outputPath;
+    }
+    return outputPath;
+}
+
 // === ANTI-DELETE SYSTEM (KHUSUS OWNER) ===
 const ANTIDELETE_CFG_FILE = path.join(__dirname, 'antidelete_config.json');
 const MAX_ANTIDELETE_CACHE = 1000;
@@ -501,6 +987,8 @@ function recordMessageForAntiDelete(waMsg) {
 async function checkAndHandleAntiDelete(sock, waMsg) {
     try {
         if (!antiDeleteConfig.enabled) return;
+        const botDigits = extractDigits(sock.user?.id || '');
+        const botLidDigits = extractDigits(sock.user?.lid || '');
         const unwrapped = unwrapMessageContainer(waMsg?.message);
         const protoMsg = unwrapped?.protocolMessage;
         if (!protoMsg) return;
@@ -683,13 +1171,49 @@ const botSentIds = new Set();
 const interactiveSessions = new Map();
 const INTERACTIVE_SESSION_TTL_MS = 2 * 60 * 1000;
 
+const BINARY_MEDIA_KEYS = new Set([
+    'mediaKey',
+    'fileSha256',
+    'fileEncSha256',
+    'firstFrameSidecar',
+    'jpegThumbnail',
+    'pngThumbnail'
+]);
+
+function reviveMediaBuffers(obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    for (const k of Object.keys(obj)) {
+        const val = obj[k];
+        if (!val) continue;
+        if (BINARY_MEDIA_KEYS.has(k) && !Buffer.isBuffer(val)) {
+            if (val instanceof Uint8Array || Array.isArray(val)) {
+                obj[k] = Buffer.from(val);
+            } else if (val?.type === 'Buffer' && Array.isArray(val.data)) {
+                obj[k] = Buffer.from(val.data);
+            } else if (typeof val === 'object') {
+                const numKeys = Object.keys(val).filter((x) => /^\d+$/.test(x));
+                if (numKeys.length > 0) {
+                    const arr = new Uint8Array(numKeys.length);
+                    for (let i = 0; i < numKeys.length; i++) {
+                        arr[i] = Number(val[String(i)]) || 0;
+                    }
+                    obj[k] = Buffer.from(arr);
+                }
+            }
+        } else if (k === 'audioMessage' && typeof val === 'object') {
+            reviveMediaBuffers(val);
+        }
+    }
+    return obj;
+}
+
 function loadMediaStore() {
     try {
         if (!fs.existsSync(MEDIA_CACHE_PATH)) return;
         const entries = JSON.parse(fs.readFileSync(MEDIA_CACHE_PATH, 'utf8'));
         if (Array.isArray(entries)) {
             for (const [id, val] of entries) {
-                if (id && val) mediaStore.set(id, val);
+                if (id && val) { if (val.mediaData) reviveMediaBuffers(val.mediaData); mediaStore.set(id, val); }
             }
         }
     } catch {}
@@ -749,8 +1273,59 @@ function getContextInfo(unwrappedMsg) {
     );
 }
 
+function isLikelyAudioBuffer(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length < 128) return false;
+    const headAscii = buf.toString('ascii', 0, 16);
+    return (
+        headAscii.includes('ftyp') ||
+        headAscii.startsWith('OggS') ||
+        headAscii.startsWith('ID3') ||
+        headAscii.startsWith('RIFF') ||
+        (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)
+    );
+}
+
+function extractEmbeddedAudioFromWebp(webpBuffer) {
+    try {
+        if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length < 20) return null;
+        if (webpBuffer.toString('ascii', 0, 4) !== 'RIFF' || webpBuffer.toString('ascii', 8, 12) !== 'WEBP') {
+            return null;
+        }
+        const riffDeclaredTotal = 8 + webpBuffer.readUInt32LE(4);
+        const standardChunks = new Set(['VP8X', 'VP8 ', 'VP8L', 'ANIM', 'ANMF', 'ALPH', 'ICCP', 'EXIF', 'XMP ']);
+        let offset = 12;
+        while (offset + 8 <= Math.min(webpBuffer.length, riffDeclaredTotal)) {
+            const fourCC = webpBuffer.toString('ascii', offset, offset + 4);
+            const chunkSize = webpBuffer.readUInt32LE(offset + 4);
+            const dataStart = offset + 8;
+            const dataEnd = dataStart + chunkSize;
+            if (dataEnd > webpBuffer.length) break;
+
+            if (!standardChunks.has(fourCC) && chunkSize > 128) {
+                const payload = webpBuffer.subarray(dataStart, dataEnd);
+                if (['AUDI', 'SND ', 'MP4A', 'OPUS', 'OGGS', 'M4A ', 'WAVE'].includes(fourCC) || isLikelyAudioBuffer(payload)) {
+                    return Buffer.from(payload);
+                }
+            }
+            offset = dataEnd + (chunkSize % 2);
+        }
+
+        // Cek data audio yang disisipkan setelah akhir container RIFF
+        if (webpBuffer.length > riffDeclaredTotal + 128) {
+            const trailing = webpBuffer.subarray(riffDeclaredTotal);
+            if (isLikelyAudioBuffer(trailing)) {
+                return Buffer.from(trailing);
+            }
+        }
+    } catch {}
+    return null;
+}
+
 function extractMediaFromUnwrapped(unwrappedMsg) {
     if (!unwrappedMsg) return null;
+    if (unwrappedMsg.stickerMessage && unwrappedMsg.audioMessage && !unwrappedMsg.stickerMessage.audioMessage) {
+        unwrappedMsg.stickerMessage.audioMessage = unwrappedMsg.audioMessage;
+    }
     const validTypes = ['imageMessage', 'videoMessage', 'stickerMessage', 'audioMessage'];
     for (const t of validTypes) {
         if (unwrappedMsg[t]) {
@@ -783,10 +1358,18 @@ function rememberMediaMessage(waMsg, skipDiskSave = false) {
             if (existing?.mediaData?.audioMessage && !extracted.mediaData.audioMessage) {
                 extracted.mediaData.audioMessage = existing.mediaData.audioMessage;
             }
+            if (extracted.type === 'stickerMessage' && extracted.mediaData?.audioMessage) {
+                recordStickerAudioInVault(extracted.mediaData);
+            }
             mediaStore.set(id, {
                 type: extracted.type,
                 mediaData: extracted.mediaData,
-                key: waMsg.key
+                key: waMsg.key,
+                meta: {
+                    pushName: waMsg?.pushName || existing?.meta?.pushName || '',
+                    senderJid: waMsg?.key?.participantPn || waMsg?.key?.participant || waMsg?.key?.senderPn || waMsg?.key?.remoteJid || '',
+                    receivedAt: getAntiDeleteTimestampMs(waMsg)
+                }
             });
             if (!skipDiskSave) saveMediaStore();
             return true;
@@ -803,7 +1386,7 @@ async function safeDownloadMedia(sock, targetInfo) {
         );
     }
 
-    const clonedMedia = { ...media };
+    const clonedMedia = reviveMediaBuffers({ ...media });
     if (!clonedMedia.url && clonedMedia.directPath) {
         clonedMedia.url = `https://mmg.whatsapp.net${clonedMedia.directPath}`;
     }
@@ -1161,6 +1744,63 @@ function parseVoiceEffect(token) {
                 name: 'robot',
                 label: 'Robot',
                 filter: 'vibrato=f=35:d=0.6,aecho=0.8:0.85:25:0.45,highpass=f=300,lowpass=f=3200',
+                speedRatio: 1.0
+            };
+        case 'cewek':
+        case 'wanita':
+        case 'girl':
+            return {
+                name: 'cewek',
+                label: 'Cewek (High Pitch)',
+                filter: 'asetrate=48000*1.22,aresample=48000,atempo=0.8197,highpass=f=180,equalizer=f=2800:t=q:w=1.2:g=3',
+                speedRatio: 1.0
+            };
+        case 'cowok':
+        case 'pria':
+        case 'boy':
+            return {
+                name: 'cowok',
+                label: 'Cowok (Deep Voice)',
+                filter: 'asetrate=48000*0.82,aresample=48000,atempo=1.2195,bass=g=6:f=140:w=0.7',
+                speedRatio: 1.0
+            };
+        case 'monster':
+        case 'demon':
+        case 'raksasa':
+            return {
+                name: 'monster',
+                label: 'Monster / Demon',
+                filter: 'asetrate=48000*0.68,aresample=48000,atempo=1.4706,bass=g=10:f=110:w=0.6,aecho=0.8:0.85:90:0.35',
+                speedRatio: 1.0
+            };
+        case 'helium':
+            return {
+                name: 'helium',
+                label: 'Helium',
+                filter: 'asetrate=48000*1.45,aresample=48000,atempo=0.6897',
+                speedRatio: 1.0
+            };
+        case 'telepon':
+        case 'radio':
+            return {
+                name: 'telepon',
+                label: 'Telepon / Radio',
+                filter: 'highpass=f=450,lowpass=f=2600,acompressor=threshold=-20dB:ratio=6:attack=5:release=50:makeup=6dB,acrusher=bits=8:mode=log:aa=1',
+                speedRatio: 1.0
+            };
+        case 'alien':
+            return {
+                name: 'alien',
+                label: 'Alien',
+                filter: 'asetrate=48000*1.15,aresample=48000,atempo=0.8696,flanger=delay=4:depth=3:regen=40:width=80:speed=2.5,aecho=0.8:0.85:60:0.4',
+                speedRatio: 1.0
+            };
+        case 'underwater':
+        case 'air':
+            return {
+                name: 'underwater',
+                label: 'Underwater (Dalam Air)',
+                filter: 'lowpass=f=420,vibrato=f=5:d=0.45,aecho=0.8:0.8:45:0.3',
                 speedRatio: 1.0
             };
         default:
@@ -1704,6 +2344,34 @@ function execFileAsync(cmd, args) {
     });
 }
 
+async function detectAlphaContentCrop(inputArgs, maxW, maxH) {
+    try {
+        const { stderr } = await execFileAsync('ffmpeg', [
+            '-y', ...inputArgs,
+            '-vf', 'alphaextract,cropdetect=16:2:0',
+            '-f', 'null', '-'
+        ]);
+        const matches = [...stderr.matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)];
+        if (matches.length === 0) return '';
+        let minX = maxW, minY = maxH, maxR = 0, maxB = 0;
+        for (const m of matches) {
+            const cw = Number(m[1]), ch = Number(m[2]), cx = Number(m[3]), cy = Number(m[4]);
+            if (cw >= 48 && ch >= 48) {
+                minX = Math.min(minX, cx);
+                minY = Math.min(minY, cy);
+                maxR = Math.max(maxR, cx + cw);
+                maxB = Math.max(maxB, cy + ch);
+            }
+        }
+        const finalW = Math.floor((maxR - minX) / 2) * 2;
+        const finalH = Math.floor((maxB - minY) / 2) * 2;
+        if (finalW >= 64 && finalH >= 64 && (finalW < maxW - 4 || finalH < maxH - 4)) {
+            return `crop=${finalW}:${finalH}:${minX}:${minY},`;
+        }
+    } catch {}
+    return '';
+}
+
 function convertAnimatedWebpToMp4(webpPath, outputMp4Path, audioPath = null) {
     return new Promise(async (resolve, reject) => {
         const framesDir = path.join(__dirname, `tovid_frames_${Date.now()}_${Math.floor(Math.random() * 1000)}`);
@@ -1754,18 +2422,19 @@ function convertAnimatedWebpToMp4(webpPath, outputMp4Path, audioPath = null) {
             if (frameMetas.length <= 1) {
                 const singlePng = path.join(framesDir, 'single.png');
                 await execFileAsync('dwebp', [webpPath, '-o', singlePng]);
+                const cropPrefix = await detectAlphaContentCrop(['-i', singlePng], canvasW, canvasH);
 
                 const cmd = ffmpeg()
                     .input(singlePng)
                     .inputOptions(['-loop', '1', '-framerate', '10']);
 
                 const outOpts = [
-                    '-vf', 'pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+                    '-vf', `${cropPrefix}scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p`,
                     '-c:v', 'libx264',
                     '-pix_fmt', 'yuv420p',
                     ...(audioPath && fs.existsSync(audioPath) ? [] : ['-t', '3']),
                     '-preset', 'veryfast',
-                    '-crf', '23',
+                    '-crf', '22',
                     '-movflags', '+faststart'
                 ];
 
@@ -1841,16 +2510,18 @@ function convertAnimatedWebpToMp4(webpPath, outputMp4Path, audioPath = null) {
             }
 
             const pattern = path.join(framesDir, 'frame_%04d.png');
+            const cropPrefix = await detectAlphaContentCrop(['-framerate', String(fps), '-i', pattern], canvasW, canvasH);
+
             const cmd = ffmpeg()
                 .input(pattern)
                 .inputOptions(['-framerate', String(fps)]);
 
             const outOpts = [
-                '-vf', 'pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+                '-vf', `${cropPrefix}scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p`,
                 '-c:v', 'libx264',
                 '-pix_fmt', 'yuv420p',
                 '-preset', 'veryfast',
-                '-crf', '23',
+                '-crf', '22',
                 '-movflags', '+faststart'
             ];
 
@@ -2434,6 +3105,7 @@ async function startBot() {
                 'auth_session',
                 'schedules.json',
                 'settings.json',
+                'sticker_audio_vault.json',
                 'index.js',
                 'package.json',
                 'package-lock.json',
@@ -2445,7 +3117,7 @@ async function startBot() {
             const tempPrefixes = [
                 'in_', 'out_', 'sa_', 'tovid_', 'dl_', 'song_',
                 'rev_', 'spd_', 'res_', 'fx_', 'cut_', 'vol_',
-                'tomp3_', 'toimg_', 'meme_'
+                'tomp3_', 'toimg_', 'meme_', 'brat_', 'bratvid_'
             ];
 
             let deletedFiles = [];
@@ -2805,54 +3477,50 @@ async function startBot() {
         if (baseCmd === '.menu') {
             const modeBadge = botSettings.adminOnly ? '🔒 Admin Only' : '🌐 Public';
             let menuText =
-                `*BOT SOUND STICKER & MEDIA* (${modeBadge})\n\n` +
-                `*1. Pembuat Stiker:*\n` +
-                `• *.s* → Ubah foto/video/stiker jadi stiker (auto transparan)\n` +
-                `  _(Arah: tengah, atas, bawah, kiri, kanan | Potong: cut 5 6)_\n` +
-                `• *.sa* → Ubah video jadi Sound Sticker bersuara\n` +
-                `• *.sa* _(Foto + Audio/VN)_ → Kirim foto sambil balas VN/audio, atau balas foto dengan VN/audio ber-caption *.sa*\n` +
-                `• *.sa tengah cut 5 6 efek bass vol max* → Gabungan crop, potong durasi, efek suara & volume\n` +
-                `  _(Opsi volume: vol 2, vol 15db, vol max, vol 0.5)_\n\n` +
-                `💡 *Tips Suara Keras:*\n` +
-                `Gunakan tombol *Teruskan (Forward)* atau *Beri Bintang* saat mengirim ulang Sound Sticker agar suaranya tetap keras (jika disimpan ke Favorit, WhatsApp otomatis mengecilkan volumenya).\n\n` +
-                `*2. Downloader & Pemutar Lagu:*\n` +
-                `• *.dl <link>* → Unduh video TikTok, IG Reels, YT Shorts, atau X/Twitter\n` +
-                `  _(Menampilkan pilihan resolusi asli maks 720p, atau ketik: .dl <link> 480p)_\n` +
-                `• *.lagu <judul>* / *.play <judul>* → Cari lagu & tampilkan 5 pilihan\n` +
-                `• *.1* – *.5* → Pilih nomor dari hasil pencarian lagu / resolusi video\n\n` +
-                `*3. Editor, Efek Suara & Konversi:*\n` +
-                `• *.efek <jenis>* → Ubah suara pada VN, audio, atau video _(bisa juga dipakai di .sa)_\n` +
-                `  _(Pilihan: bass, tupai, slow, gema, robot)_\n` +
-                `• *.vol <angka>* → Ubah volume video atau audio/VN\n` +
-                `  _(Contoh: .vol 2, .vol 15db, .vol max, .vol 0.5)_\n` +
-                `• *.speed <angka>* → Ubah kecepatan video atau VN/audio _(contoh: .speed 1.5, .speed 2, .speed 0.5)_\n` +
-                `• *.res <resolusi>* → Ubah/tingkatkan resolusi foto & video _(contoh: .res hd, .res 2x, .res 4k, .res 1080p, .res 720p)_\n` +
-                `• *.reverse* → Putar balik (rewind) video atau VN/audio beserta suaranya\n` +
-                `• *.cut <mulai> <durasi>* → Potong bagian video/audio _(contoh: .cut 10 6 atau .cut 1:15 8)_\n` +
-                `• *.tomp3* → Ambil audio dari video\n` +
-                `• *.tovid* → Ubah stiker bergerak jadi video\n• *.brat* <teks> → Buat stiker teks brat\n• *.bratvid* <teks> → Buat stiker animasi teks brat\n` +
-                `• *.toimg* → Ubah stiker diam jadi gambar PNG`;
+                '*BOT STIKER & MEDIA* (' + modeBadge + ')\n\n' +
+                '*🎨 PEMBUAT STIKER*\n' +
+                '▸ *`.s`* _arah_ — Stiker foto/video _(tengah, atas, bawah, kiri, kanan)_\n' +
+                '▸ *`.sa`* — Sound Sticker _(video, atau foto + balas VN/audio)_\n' +
+                '▸ *`.meme`* _atas | bawah_ — Stiker meme teks atas & bawah\n' +
+                '▸ *`.memeatas`* _teks_ — Stiker meme teks atas saja\n' +
+                '▸ *`.memebawah`* _teks_ — Stiker meme teks bawah saja\n' +
+                '▸ *`.brat`* _teks_ — Stiker teks brat diam\n' +
+                '▸ *`.bratvid`* _teks_ — Stiker teks brat bergerak\n' +
+                '💡 _Tips: Pakai *Teruskan (Forward)* pada Sound Sticker agar suaranya tetap keras._\n\n' +
+                '*📥 UNDUH & MUSIK*\n' +
+                '▸ *`.dl`* _link_ — Unduh video TikTok, IG, YT, X _(maks 720p)_\n' +
+                '▸ *`.lagu`* _judul_ — Cari & putar lagu dari YouTube\n' +
+                '▸ *`.1`* s/d *`.5`* — Pilih nomor lagu atau resolusi video\n\n' +
+                '*🎛️ EDIT & KONVERSI*\n' +
+                '▸ *`.efek`* _jenis_ — Ubah suara _(bass, tupai, slow, gema, robot, cewek, cowok, monster, helium, telepon, alien, underwater)_\n' +
+                '▸ *`.vol`* _angka_ — Atur volume _(2, 15db, max, 0.5)_\n' +
+                '▸ *`.speed`* _angka_ — Ubah kecepatan _(0.5 – 4)_\n' +
+                '▸ *`.res`* _ukuran_ — Ubah resolusi foto/video _(hd, 2x, 4k, 1080p, 720p)_\n' +
+                '▸ *`.cut`* _mulai durasi_ — Potong video/audio _(contoh: .cut 10 6)_\n' +
+                '▸ *`.reverse`* — Putar balik video atau audio/VN\n' +
+                '▸ *`.tomp3`* — Ubah video menjadi audio\n' +
+                '▸ *`.tovid`* — Ubah stiker bergerak menjadi video\n' +
+                '▸ *`.toimg`* — Ubah stiker diam menjadi foto PNG';
 
             if (isOwner && isSelfChat) {
                 menuText +=
-                    `\n\n━━━━━━━━━━━━━━━━━━\n` +
-                    `👑 *MENU KHUSUS OWNER* _(hanya tampil di Self-Chat)_\n\n` +
-                    `*Privasi, Kontrol Akses & Cache:*\n` +
-                    `• *.rvo* → Buka foto/video/VN 1x lihat diam-diam ke Self-Chat _(atau .rvo sini)_\n` +
-                    `• *.antidelete on/off* → Rekam pesan dihapus orang lain ke Self-Chat\n` +
-                    `• *.admin* → Kunci bot (hanya kamu yang bisa pakai)\n` +
-                    `• *.public* → Buka akses bot untuk semua orang\n` +
-                    `• *.wm Pack | Author* → Ubah watermark nama pack stiker\n` +
-                    `• *.hapuscache* → Bersihkan file sampah & cache bot beserta riwayatnya\n\n` +
-                    `*Pesan Terjadwal & Sistem:*\n` +
-                    `• *.jadwal* 0812xxx, 12:30, 1, pesan\n` +
-                    `  _(Atau ketik .jadwal saja lalu Edit pesanmu)_\n` +
-                    `• *.listjadwal* → Cek antrean & hitung mundur\n` +
-                    `• *.stopjadwal* id / all → Hentikan jadwal\n` +
-                    `• *.riwayatjadwal* → Catatan terkirim & berhenti\n` +
-                    `• *.hapusriwayat* → Bersihkan riwayat jadwal\n` +
-                    `• *.jam* → Cek waktu realtime WIB bot\n` +
-                    `• *.ping* → Cek kecepatan respons & RAM Termux`;
+                    '\n\n━━━━━━━━━━━━━━━━━━\n' +
+                    '👑 *MENU OWNER*\n\n' +
+                    '*🔒 PRIVASI & KONTROL*\n' +
+                    '▸ *`.rvo`* — Buka pesan 1x lihat ke Self-Chat _(atau .rvo sini)_\n' +
+                    '▸ *`.antidelete`* _on/off_ — Rekam pesan orang lain yang dihapus\n' +
+                    '▸ *`.admin`* — Kunci bot khusus untuk Owner\n' +
+                    '▸ *`.public`* — Buka akses bot untuk semua orang\n' +
+                    '▸ *`.wm`* _Pack | Author_ — Ubah nama pack stiker\n' +
+                    '▸ *`.hapuscache`* — Bersihkan file sampah & cache bot\n\n' +
+                    '*⏰ JADWAL & SISTEM*\n' +
+                    '▸ *`.jadwal`* — Buat pesan terjadwal otomatis\n' +
+                    '▸ *`.listjadwal`* — Lihat antrean jadwal aktif\n' +
+                    '▸ *`.stopjadwal`* _id / all_ — Hentikan jadwal aktif\n' +
+                    '▸ *`.riwayatjadwal`* — Lihat riwayat jadwal selesai\n' +
+                    '▸ *`.hapusriwayat`* — Hapus riwayat jadwal\n' +
+                    '▸ *`.jam`* — Cek waktu WIB bot saat ini\n' +
+                    '▸ *`.ping`* — Cek kecepatan respons & sisa RAM';
             }
 
             const sent = await sock.sendMessage(remoteJid, { text: menuText }, { quoted: msg });
@@ -3460,7 +4128,11 @@ async function startBot() {
         if (cachedQuoted && (cachedQuoted.mediaData?.url || cachedQuoted.mediaData?.directPath)) {
             quotedMediaObj = {
                 type: quotedExtracted?.type || cachedQuoted.type,
-                mediaData: { ...(quotedExtracted?.mediaData || {}), ...cachedQuoted.mediaData },
+                mediaData: reviveMediaBuffers({
+                ...(quotedExtracted?.mediaData || {}),
+                ...cachedQuoted.mediaData,
+                audioMessage: cachedQuoted.mediaData?.audioMessage || quotedExtracted?.mediaData?.audioMessage
+            }),
                 key: cachedQuoted.key || {
                     remoteJid,
                     id: quotedId,
@@ -3537,6 +4209,272 @@ async function startBot() {
             } finally {
                 if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
                 if (fs.existsSync(tempWebp)) fs.unlinkSync(tempWebp);
+            }
+            return;
+        }
+
+        // === PERINTAH .meme, .memeatas, .memebawah (STIKER MEME FONT IMPACT + DETEKSI SUARA 4 JALUR) ===
+        if (
+            baseCmd === '.meme' ||
+            baseCmd === '.memeatas' ||
+            baseCmd === '.memetop' ||
+            baseCmd === '.memebawah' ||
+            baseCmd === '.memebottom'
+        ) {
+            const rawMemeText = caption.slice(parts[0].length).trim();
+            let topText = '';
+            let bottomText = '';
+
+            if (baseCmd === '.memeatas' || baseCmd === '.memetop') {
+                topText = rawMemeText;
+            } else if (baseCmd === '.memebawah' || baseCmd === '.memebottom') {
+                bottomText = rawMemeText;
+            } else {
+                if (rawMemeText.includes('|')) {
+                    const [tPart, ...bParts] = rawMemeText.split('|');
+                    topText = (tPart || '').trim();
+                    bottomText = bParts.join('|').trim();
+                } else {
+                    bottomText = rawMemeText;
+                }
+            }
+
+            if (!topText && !bottomText) {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    {
+                        text:
+                            '⚠️ Masukkan teks meme setelah perintah:\n' +
+                            '• *.meme teks atas | teks bawah*\n' +
+                            '• *.memeatas teks atas*\n' +
+                            '• *.memebawah teks bawah*\n' +
+                            '_(Kirim bersama foto, video, atau stiker, atau balas media yang sudah ada)_'
+                    },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            // Cek apakah user memasangkan stiker/foto dengan VN/audio secara langsung
+            const isVisualCandidate = (m) =>
+                m && (m.type === 'imageMessage' || m.type === 'videoMessage' || m.type === 'stickerMessage');
+            const isAudioCandidate = (m) =>
+                m && m.type === 'audioMessage';
+
+            let targetVisualMedia = activeMedia;
+            let pairedAudioMedia = null;
+
+            if (isVisualCandidate(mainMediaObj) && isAudioCandidate(quotedMediaObj)) {
+                targetVisualMedia = mainMediaObj;
+                pairedAudioMedia = quotedMediaObj;
+            } else if (isAudioCandidate(mainMediaObj) && isVisualCandidate(quotedMediaObj)) {
+                targetVisualMedia = quotedMediaObj;
+                pairedAudioMedia = mainMediaObj;
+            }
+
+            if (!targetVisualMedia || targetVisualMedia.type === 'audioMessage') {
+                const sent = await sock.sendMessage(
+                    remoteJid,
+                    { text: '⚠️ Kirim atau balas *foto, video, atau stiker* dengan perintah *.meme*, *.memeatas*, atau *.memebawah*.' },
+                    { quoted: msg }
+                );
+                trackBotSentId(sent?.key?.id);
+                return;
+            }
+
+            const targetIsSticker = targetVisualMedia.type === 'stickerMessage';
+            const targetIsVideo =
+                targetVisualMedia.type === 'videoMessage' ||
+                Boolean(targetVisualMedia.mediaData?.isAnimated);
+
+            const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            const ext = targetIsSticker ? 'webp' : targetIsVideo ? 'mp4' : 'jpg';
+            const tempIn = path.join(__dirname, `meme_in_${stamp}.${ext}`);
+            const tempAnimMp4 = path.join(__dirname, `meme_anim_${stamp}.mp4`);
+            const tempWebp = path.join(__dirname, `meme_out_${stamp}.webp`);
+            const tempAud = path.join(__dirname, `meme_aud_${stamp}.m4a`);
+            const tempPairedRaw = path.join(__dirname, `meme_pair_${stamp}.media`);
+            const tempFilesList = [tempIn, tempAnimMp4, tempWebp, tempAud, tempPairedRaw];
+
+            try {
+                await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+                const buffer = await safeDownloadMedia(sock, targetVisualMedia);
+                fs.writeFileSync(tempIn, buffer);
+
+                let sourcePath = tempIn;
+                let treatAsVideo = targetIsVideo;
+                let hasAttachedAudio = false;
+                let attachedAudioSec = 5;
+
+                // JALUR 0: Audio/VN yang dipasangkan langsung oleh user bersama stiker/foto
+                if (pairedAudioMedia) {
+                    const pairBuf = await safeDownloadMedia(sock, pairedAudioMedia);
+                    fs.writeFileSync(tempPairedRaw, pairBuf);
+                    const pairInfo = await getMediaInfo(tempPairedRaw);
+                    if (pairInfo.hasAudio) {
+                        const trimPair = resolveTrimRange(pairInfo.rawDuration, null, null, 30);
+                        await renderAudioM4a(tempPairedRaw, tempAud, trimPair.ceilSeconds, DEFAULT_SA_NORMALIZER, 0);
+                        attachedAudioSec = trimPair.ceilSeconds;
+                        hasAttachedAudio = true;
+                    }
+                }
+
+                // DETEKSI SUARA 4 JALUR UNTUK SOUND STICKER
+                if (!hasAttachedAudio && targetIsSticker) {
+                    const shaKey = getStickerShaKey(targetVisualMedia.mediaData);
+                    const vaultEntry = shaKey ? stickerAudioVault.get(shaKey) : null;
+
+                    const embeddedAudio =
+                        targetVisualMedia.mediaData?.audioMessage ||
+                        cachedQuoted?.mediaData?.audioMessage ||
+                        quotedExtracted?.mediaData?.audioMessage ||
+                        unwrappedMain?.audioMessage ||
+                        unwrappedQuoted?.audioMessage ||
+                        ctxInfo?.quotedMessage?.audioMessage ||
+                        vaultEntry?.audioMessage ||
+                        null;
+
+                    if (embeddedAudio && (embeddedAudio.url || embeddedAudio.directPath)) {
+                        try {
+                            const audBuf = await safeDownloadMedia(sock, {
+                                type: 'audioMessage',
+                                mediaData: embeddedAudio,
+                                key: targetVisualMedia.key
+                            });
+                            fs.writeFileSync(tempAud, audBuf);
+                            const audMeta = await getMediaInfo(tempAud);
+                            attachedAudioSec = Math.min(30, Math.max(1, Math.ceil(audMeta.rawDuration || Number(embeddedAudio.seconds) || 5)));
+                            hasAttachedAudio = true;
+                            console.log('[MEME AUDIO] Berhasil diambil dari metadata/vault:', audBuf.length, 'bytes');
+                        } catch (audErr) {
+                            console.error('[MEME STICKER AUDIO ERROR]:', audErr.message);
+                        }
+                    }
+
+                    // Jalur 4: Pindai chunk RIFF & byte audio tertanam di dalam file .webp
+                    if (!hasAttachedAudio) {
+                        const chunkAudio = extractEmbeddedAudioFromWebp(buffer);
+                        if (chunkAudio) {
+                            fs.writeFileSync(tempPairedRaw, chunkAudio);
+                            const chunkInfo = await getMediaInfo(tempPairedRaw);
+                            if (chunkInfo.hasAudio) {
+                                const trimChunk = resolveTrimRange(chunkInfo.rawDuration, null, null, 30);
+                                await renderAudioM4a(tempPairedRaw, tempAud, trimChunk.ceilSeconds, DEFAULT_SA_NORMALIZER, 0);
+                                attachedAudioSec = trimChunk.ceilSeconds;
+                                hasAttachedAudio = true;
+                                console.log('[MEME AUDIO] Berhasil diekstrak dari biner WebP:', chunkAudio.length, 'bytes');
+                            }
+                        }
+                    }
+                }
+
+                if (targetIsSticker) {
+                    const isAnimatedWebp =
+                        Boolean(targetVisualMedia?.mediaData?.isAnimated) ||
+                        buffer.includes(Buffer.from('ANIM'));
+                    if (isAnimatedWebp) {
+                        await convertAnimatedWebpToMp4(tempIn, tempAnimMp4, null);
+                        sourcePath = tempAnimMp4;
+                        treatAsVideo = true;
+                    } else if (hasAttachedAudio) {
+                        const staticPng = path.join(__dirname, `meme_static_${stamp}.png`);
+                        tempFilesList.push(staticPng);
+                        await convertWebpToPng(tempIn, staticPng);
+                        await execFileAsync('ffmpeg', [
+                            '-y', '-loop', '1', '-framerate', '2', '-i', staticPng,
+                            '-t', String(attachedAudioSec),
+                            '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p',
+                            '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                            tempAnimMp4
+                        ]);
+                        sourcePath = tempAnimMp4;
+                        treatAsVideo = true;
+                    } else {
+                        treatAsVideo = false;
+                    }
+                } else if (targetIsVideo) {
+                    const vidMeta = await getMediaInfo(tempIn);
+                    if (vidMeta.hasAudio) {
+                        const trimVid = resolveTrimRange(vidMeta.rawDuration, null, null, 30);
+                        await renderAudioM4a(tempIn, tempAud, trimVid.ceilSeconds, DEFAULT_SA_NORMALIZER, 0);
+                        attachedAudioSec = trimVid.ceilSeconds;
+                        hasAttachedAudio = true;
+                    }
+                }
+
+                const info = await getMediaInfo(sourcePath);
+                const trim = treatAsVideo
+                    ? resolveTrimRange(info.rawDuration, null, null, 30)
+                    : { ceilSeconds: 1 };
+
+                const targetDurationSec = hasAttachedAudio
+                    ? Math.max(trim.ceilSeconds, attachedAudioSec)
+                    : trim.ceilSeconds;
+
+                await renderMemeStickerWebp(
+                    sourcePath,
+                    tempWebp,
+                    treatAsVideo,
+                    targetDurationSec,
+                    info.autoCrop,
+                    topText,
+                    bottomText,
+                    tempFilesList,
+                    stamp
+                );
+
+                const finalSticker = addStickerExif(
+                    fs.readFileSync(tempWebp),
+                    hasAttachedAudio ? 'Sound Meme Stickers' : 'Meme Stickers',
+                    'BotWA'
+                );
+
+                if (hasAttachedAudio && fs.existsSync(tempAud)) {
+                    const audioBuffer = fs.readFileSync(tempAud);
+                    const uploadedSticker = await prepareWAMessageMedia(
+                        { sticker: finalSticker },
+                        { upload: sock.waUploadToServer }
+                    );
+                    const uploadedAudio = await prepareWAMessageMedia(
+                        {
+                            audio: audioBuffer,
+                            mimetype: 'audio/mp4',
+                            ptt: false,
+                            seconds: Math.min(30, Math.max(1, targetDurationSec))
+                        },
+                        { upload: sock.waUploadToServer }
+                    );
+
+                    uploadedSticker.stickerMessage.audioMessage = uploadedAudio.audioMessage;
+
+                    const waMsg = generateWAMessageFromContent(
+                        remoteJid,
+                        { stickerMessage: uploadedSticker.stickerMessage },
+                        { userJid: sock.user.id, quoted: msg }
+                    );
+
+                    await sock.relayMessage(remoteJid, waMsg.message, { messageId: waMsg.key.id });
+                    trackBotSentId(waMsg?.key?.id);
+                    rememberMediaMessage(waMsg);
+                } else {
+                    const sent = await sock.sendMessage(remoteJid, { sticker: finalSticker }, { quoted: msg });
+                    trackBotSentId(sent?.key?.id);
+                    rememberMediaMessage(sent);
+                }
+
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+            } catch (err) {
+                console.error(`Detail Error ${baseCmd}:`, err);
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+                const sent = await sock.sendMessage(remoteJid, { text: `Error ${baseCmd}: ${err.message}` }, { quoted: msg });
+                trackBotSentId(sent?.key?.id);
+            } finally {
+                for (const f of tempFilesList) {
+                    try {
+                        if (fs.existsSync(f)) fs.unlinkSync(f);
+                    } catch {}
+                }
             }
             return;
         }
@@ -4091,7 +5029,14 @@ async function startBot() {
                             '• *.efek tupai* (Suara melengking cepat)\n' +
                             '• *.efek slow* (Suara berat lambat)\n' +
                             '• *.efek gema* (Gema ruangan)\n' +
-                            '• *.efek robot* (Suara robot)'
+                            '• *.efek robot* (Suara robot)\n' +
+                            '• *.efek cewek* (Nada tinggi tanpa ubah tempo)\n' +
+                            '• *.efek cowok* (Nada berat tanpa ubah tempo)\n' +
+                            '• *.efek monster* (Suara raksasa gelap)\n' +
+                            '• *.efek helium* (Melengking tinggi)\n' +
+                            '• *.efek telepon* (Efek radio/walkie-talkie)\n' +
+                            '• *.efek alien* (Modulasi luar angkasa)\n' +
+                            '• *.efek underwater* (Suara di dalam air)'
                     },
                     { quoted: msg }
                 );
@@ -4447,12 +5392,12 @@ async function startBot() {
             return;
         }
 
-        // === PERINTAH .tovid (STIKER ANIMASI / SOUND STICKER KE VIDEO MP4) ===
+        // === PERINTAH .tovid (STIKER VIDEO BIASA KE MP4 FULLSCREEN) ===
         if (baseCmd === '.tovid' || baseCmd === '.tomp4') {
             if (!isSticker || !activeMedia) {
                 const sent = await sock.sendMessage(
                     remoteJid,
-                    { text: '⚠️ Balas stiker bergerak (atau Sound Sticker) dengan perintah *.tovid*.' },
+                    { text: '⚠️ Balas stiker bergerak dengan perintah *.tovid*.' },
                     { quoted: msg }
                 );
                 trackBotSentId(sent?.key?.id);
@@ -4461,7 +5406,6 @@ async function startBot() {
 
             const stamp = Date.now();
             const tempWebp = path.join(__dirname, `tovid_${stamp}.webp`);
-            const tempAud = path.join(__dirname, `tovid_aud_${stamp}.m4a`);
             const tempMp4 = path.join(__dirname, `tovid_${stamp}.mp4`);
 
             try {
@@ -4469,33 +5413,13 @@ async function startBot() {
                 const webpBuf = await safeDownloadMedia(sock, activeMedia);
                 fs.writeFileSync(tempWebp, webpBuf);
 
-                let hasExtractedAudio = false;
-                const embeddedAudio =
-                    activeMedia.mediaData?.audioMessage ||
-                    quotedExtracted?.mediaData?.audioMessage;
-                console.log('[TOVID DEBUG] Audio tertanam terdeteksi:', Boolean(embeddedAudio));
-                if (embeddedAudio && (embeddedAudio.url || embeddedAudio.directPath)) {
-                    try {
-                        const audBuf = await safeDownloadMedia(sock, {
-                            type: 'audioMessage',
-                            mediaData: embeddedAudio,
-                            key: activeMedia.key
-                        });
-                        fs.writeFileSync(tempAud, audBuf);
-                        hasExtractedAudio = true;
-                        console.log('[TOVID DEBUG] Audio berhasil diunduh:', audBuf.length, 'bytes');
-                    } catch (audErr) {
-                        console.error('[TOVID AUDIO ERROR]:', audErr.message);
-                    }
-                }
-
-                await convertAnimatedWebpToMp4(tempWebp, tempMp4, hasExtractedAudio ? tempAud : null);
+                await convertAnimatedWebpToMp4(tempWebp, tempMp4, null);
 
                 const sent = await sock.sendMessage(
                     remoteJid,
                     {
                         video: fs.readFileSync(tempMp4),
-                        caption: hasExtractedAudio ? '🎬 Sound Sticker berhasil diubah ke video!' : '🎬 Stiker berhasil diubah ke video!'
+                        caption: '🎬 Stiker berhasil diubah ke video!'
                     },
                     { quoted: msg }
                 );
@@ -4509,7 +5433,6 @@ async function startBot() {
                 trackBotSentId(sent?.key?.id);
             } finally {
                 if (fs.existsSync(tempWebp)) fs.unlinkSync(tempWebp);
-                if (fs.existsSync(tempAud)) fs.unlinkSync(tempAud);
                 if (fs.existsSync(tempMp4)) fs.unlinkSync(tempMp4);
             }
             return;
