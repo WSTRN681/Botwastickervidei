@@ -1333,6 +1333,12 @@ async function preCacheViewOnceMedia(sock, waMsg) {
         );
 
         if (!hasLink) {
+            if (!waMsg.key?.fromMe && typeof sock.requestPlaceholderResend === 'function') {
+                try {
+                    await sock.requestPlaceholderResend(waMsg.key);
+                    console.log('[RVO RESEND] Meminta ulang paket media 1x lihat ke perangkat utama...');
+                } catch {}
+            }
             return false;
         }
 
@@ -5765,6 +5771,9 @@ async function startBot() {
         for (const m of messages) {
             rememberMediaMessage(m);
             recordMessageForAntiDelete(m);
+            if (!m.message && m.messageStubType === 2 && !m.key?.fromMe && typeof sock.requestPlaceholderResend === 'function') {
+                sock.requestPlaceholderResend(m.key).catch(() => {});
+            }
             preCacheViewOnceMedia(sock, m);
             await checkAndHandleAntiDelete(sock, m);
             if (type === 'notify') {
