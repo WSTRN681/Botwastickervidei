@@ -5818,6 +5818,7 @@ async function startBot() {
         if (updated) saveMediaStore();
     });
 
+    const recentHandledMsgIds = new Set();
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         for (const m of messages) {
 
@@ -5838,8 +5839,26 @@ async function startBot() {
             recordMessageForAntiDelete(m);
             preCacheViewOnceMedia(sock, m);
             await checkAndHandleAntiDelete(sock, m);
-            if (type === 'notify') {
-                handleIncomingMessage(m, false).catch((e) => console.error('[MSG HANDLER ERROR]:', e));
+            const rawTs = Number(m?.messageTimestamp?.low ?? m?.messageTimestamp ?? 0);
+            const msgAgeSec = rawTs > 0 ? Math.floor(Date.now() / 1000) - rawTs : 0;
+            const isFreshSelfAppend =
+                type === 'append' &&
+                Boolean(m?.key?.fromMe) &&
+                msgAgeSec >= -15 &&
+                msgAgeSec <= 90;
+
+            if (type === 'notify' || isFreshSelfAppend) {
+                const msgUniqueId = m?.key?.id;
+                if (!msgUniqueId || !recentHandledMsgIds.has(msgUniqueId)) {
+                    if (msgUniqueId) {
+                        recentHandledMsgIds.add(msgUniqueId);
+                        if (recentHandledMsgIds.size > 500) {
+                            const firstId = recentHandledMsgIds.values().next().value;
+                            recentHandledMsgIds.delete(firstId);
+                        }
+                    }
+                    handleIncomingMessage(m, false).catch((e) => console.error('[MSG HANDLER ERROR]:', e));
+                }
             }
         }
     });
